@@ -18,8 +18,11 @@ use crate::{
             StorageClassMask,
         },
         expr_context::{ExprContext, TableMetadata},
-        expression_index::{normalize_expr_for_index_matching, single_table_column_usage},
-        optimizer::constraints::{BinaryExprSide, SeekRangeConstraint},
+        expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
+        optimizer::{
+            constraints::{BinaryExprSide, SeekRangeConstraint},
+            AvailableIndexes,
+        },
         planner::determine_where_to_eval_term,
     },
     types::KeyInfo,
@@ -470,8 +473,9 @@ pub enum SubqueryEvalPhase {
     PostWriteReturning,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubqueryOrigin {
+    #[default]
     SelectList,
     SelectWhere,
     SelectGroupBy,
@@ -741,7 +745,14 @@ impl Plan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EphemeralRowidMode {
     /// The last result column is used as the rowid key.
-    FromResultColumns,
+    FromResultColumns {
+        /// Do not store a row whose key is NULL. The write set of an
+        /// UPDATE ... FROM can give such a row: an aggregate over no rows, or
+        /// a RIGHT JOIN row that matches no target row. SQLite's SRT_Upfrom
+        /// skips it in the same way. Other queries never give a NULL key, so
+        /// they do not emit the check.
+        skip_null_key: bool,
+    },
     /// Generate a fresh rowid for each inserted row.
     Auto,
 }
@@ -1129,7 +1140,7 @@ pub enum SimpleAggregate {
     Count,
     /// `SELECT min(expr) FROM …` or `SELECT max(expr) FROM …` — the optimizer
     /// will pick an index that delivers rows in the right order so the emitter
-    /// only needs to read the first (non-NULL for MIN) row.
+    /// only needs to read the first non-NULL row.
     MinMax(Box<MinMaxDef>),
 }
 
@@ -1185,6 +1196,9 @@ pub struct SelectPlan {
     /// When set, this query is a simple aggregate (COUNT(*), MIN, or MAX)
     /// that can be satisfied without a full table scan.
     pub simple_aggregate: Option<SimpleAggregate>,
+    /// The error that coding this query reports, which binding held (see
+    /// [crate::translate::expr::QueryBindContext::codegen_error]).
+    pub(crate) codegen_error: Option<crate::LimboError>,
 }
 
 impl SelectPlan {
@@ -1318,17 +1332,9 @@ pub struct UpdateSetClause {
     /// match against these, so `SET rowid` and `SET id` differ even when `id` is
     /// the INTEGER PRIMARY KEY.
     pub column_names: Vec<ast::Name>,
-    /// Original user-visible SET expression.
+    /// The SET value. In UPDATE ... FROM, this reads the column of the
+    /// scratch table that the write-set SELECT fills with the value.
     pub expr: Box<ast::Expr>,
-    /// In UPDATE FROM, SET clause expressions are rewritten to read from the
-    /// scratch table populated before the write loop.
-    ///
-    /// For example, `UPDATE t SET a = s.x + 1 FROM s WHERE t.id = s.id` rewrites
-    /// the SET expression `s.x + 1` (a column reference into the FROM table + a literal 1) into a
-    /// `Column` read from the ephemeral scratch table that was populated during
-    /// the collection phase. That column in the scratch table contains the evaluated result
-    /// of s.x + 1.
-    pub update_from_result: Option<Box<ast::Expr>>,
 }
 
 impl UpdateSetClause {
@@ -1337,14 +1343,7 @@ impl UpdateSetClause {
             column_index,
             column_names: vec![column_name],
             expr,
-            update_from_result: None,
         }
-    }
-
-    /// If UPDATE ... FROM, the this is the materialized result of a SET clause expression derived from the FROM clause;
-    /// otherwise, it is the original expression.
-    pub fn emitted_expr(&self) -> &ast::Expr {
-        self.update_from_result.as_deref().unwrap_or(&self.expr)
     }
 }
 
@@ -1370,6 +1369,10 @@ pub struct UpdatePlan {
     pub or_conflict: Option<ResolveType>,
     /// SET clause assignments
     pub set_clauses: Vec<UpdateSetClause>,
+    /// For a STRICT target table, the source of each SET value, indexed by
+    /// column. It is found before UPDATE ... FROM moves the SET values into
+    /// its write-set SELECT.
+    pub set_value_sources: Vec<crate::dialect::CastSource>,
     pub where_clause: Vec<WhereTerm>,
     /// Optional RETURNING clause.
     pub returning: Option<Vec<ResultSetColumn>>,
@@ -1382,7 +1385,10 @@ pub struct UpdatePlan {
     /// cell of CDC table. This field is present only for update plans created for
     /// ALTER TABLE when CDC mode has "updates" values.
     pub cdc_update_alter_statement: Option<String>,
-    /// Subqueries that appear in the WHERE clause (for non-ephemeral path)
+    /// The subqueries that the UPDATE runs. In UPDATE ... FROM, these are the
+    /// subqueries of RETURNING; the write-set SELECT has the others. In a plain
+    /// UPDATE, these are the subqueries of SET, WHERE and RETURNING, until a
+    /// write-set SELECT takes the WHERE subqueries.
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this UPDATE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
@@ -1882,6 +1888,13 @@ pub struct OuterQueryReference {
     /// Scope depth for this outer reference. 0 = immediate outer scope,
     /// 1 = grandparent scope, etc. Used to avoid false "ambiguous column"
     /// errors when the same column name exists at different nesting depths.
+    /// Only binding reads it, and only in the tables of the query that it is
+    /// binding, which [crate::translate::expr::BindScope::flatten] made from
+    /// the scope of that query. A bound subquery that then moves to another
+    /// query, as the arguments of an aggregate that an enclosing query
+    /// computes or a copy of an alias value do, keeps the depths that it was
+    /// bound with, but it is not bound again, so these depths are not read.
+    /// Code after binding finds a table by its `internal_id`.
     pub scope_depth: usize,
 }
 
@@ -2133,37 +2146,71 @@ impl TableReferences {
     /// can plan a covering scan because the expression value lives inside
     /// the index key.
     ///
+    /// Example: SELECT a+b FROM t WHERE a+b=5 with INDEX ON t(a+b)
+    /// We want to remember that (a+b) is available on an index key and that
+    /// columns a and b are only needed to produce that expression. Later we
+    /// can avoid opening the table cursor if all column references are
+    /// covered by expression keys.
+    ///
     /// `where_term` is the WHERE term when `expr` is that whole term.
-    pub fn register_expression_index_usage(
+    pub(crate) fn register_expression_index_usage(
         &mut self,
         expr: &ast::Expr,
         where_term: Option<&WhereTerm>,
+        available_indexes: &AvailableIndexes,
     ) {
         let Some((table_id, columns_mask)) = single_table_column_usage(expr) else {
             return;
         };
-        let Some(table_ref) = self
-            .joined_tables()
-            .iter()
-            .find(|t| t.internal_id == table_id)
-        else {
+        let Some(table_ref) = self.find_joined_table_by_internal_id(table_id) else {
             return;
         };
-        let normalized = normalize_expr_for_index_matching(expr, table_ref, self);
-        let may_be_null_row = self.index_cursor_may_be_null_row(table_id);
         let proves_partial_index =
             where_term.is_some_and(|term| table_ref.where_term_can_prove_partial_index(term));
-        if let Some(table_ref_mut) = self
-            .joined_tables_mut()
-            .iter_mut()
-            .find(|t| t.internal_id == table_id)
+        if columns_mask.is_empty() {
+            return;
+        }
+        if let Some(pos) = table_ref
+            .expression_index_usages
+            .iter()
+            .position(|usage| exprs_are_equivalent(&usage.expr, expr))
         {
-            table_ref_mut.register_expression_index_usage(
-                normalized,
-                columns_mask,
-                may_be_null_row,
-                proves_partial_index,
-            );
+            if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {
+                table_ref_mut.expression_index_usages[pos].only_proves_partial_index &=
+                    proves_partial_index;
+            }
+            return;
+        }
+        // An outer join can set this table to a null row. That row computes
+        // the expression from the table columns, so the index key does not
+        // cover them.
+        let may_be_null_row = self.index_cursor_may_be_null_row(table_id);
+        let indexes = || {
+            available_indexes
+                .indexes_for_table(table_id)
+                .into_iter()
+                .flatten()
+        };
+        let key_indexes = indexes()
+            .filter(|index| {
+                !may_be_null_row && index_expression_position(index, expr, table_ref).is_some()
+            })
+            .map(|index| index.name.as_str().to_string())
+            .collect();
+        let where_clause_indexes = indexes()
+            .filter(|index| schema_expr_is(index.bound_where_clause(), expr, table_ref))
+            .map(|index| index.name.as_str().to_string())
+            .collect();
+        if let Some(table_ref_mut) = self.find_joined_table_by_internal_id_mut(table_id) {
+            table_ref_mut
+                .expression_index_usages
+                .push(ExpressionIndexUsage {
+                    expr: Box::new(expr.clone()),
+                    columns_mask,
+                    key_indexes,
+                    where_clause_indexes,
+                    only_proves_partial_index: proves_partial_index,
+                });
         }
     }
 
@@ -2214,40 +2261,6 @@ impl TableReferences {
                     .iter()
                     .find(|t| t.internal_id == internal_id)
                     .map(|t| (true, &t.table))
-            })
-    }
-
-    /// Returns an immutable reference to the [Table] with the given identifier,
-    /// where identifier is either the literal name of the table or an alias.
-    pub fn find_table_by_identifier(&self, identifier: &str) -> Option<&Table> {
-        self.joined_tables
-            .iter()
-            .find(|t| t.identifier == identifier)
-            .map(|t| &t.table)
-            .or_else(|| {
-                self.outer_query_refs
-                    .iter()
-                    .find(|t| t.identifier == identifier)
-                    .map(|t| &t.table)
-            })
-    }
-
-    /// Returns an immutable reference to the first [Table] whose underlying
-    /// table name matches `name`. Unlike [find_table_by_identifier], this
-    /// searches by the base table name (e.g. "t1") rather than the alias
-    /// (e.g. "a"). This is needed when looking up column metadata for
-    /// ephemeral auto-indexes, whose `table_name` field stores the base name
-    /// while the table reference may be aliased.
-    pub fn find_table_by_table_name(&self, name: &str) -> Option<&Table> {
-        self.joined_tables
-            .iter()
-            .find(|t| t.table.legacy_name() == name)
-            .map(|t| &t.table)
-            .or_else(|| {
-                self.outer_query_refs
-                    .iter()
-                    .find(|t| t.table.legacy_name() == name)
-                    .map(|t| &t.table)
             })
     }
 
@@ -2891,15 +2904,15 @@ impl<T> TryFrom<u128> for BitSet<T> {
 
 #[derive(Clone, Debug)]
 pub struct ExpressionIndexUsage {
-    /// Normalized (non-bound) ast of the expression as stored on an index column.
-    /// Example: `lower(name)` for INDEX ON t(lower(name)).
-    pub normalized_expr: Box<ast::Expr>,
+    /// The bound expression. Example: `lower(name)` for INDEX ON t(lower(name)).
+    pub expr: Box<ast::Expr>,
     /// Columns required to compute the expression. Helps decide whether using
     /// the expression value from the index fully covers those column reads.
     pub columns_mask: ColumnUsedMask,
-    /// An outer join can set this table to a null row. That row computes the
-    /// expression from the table columns, so the index key does not cover them.
-    pub may_be_null_row: bool,
+    /// The names of the indexes that store the expression in their key.
+    pub key_indexes: Vec<String>,
+    /// The names of the partial indexes whose WHERE clause is the expression.
+    pub where_clause_indexes: Vec<String>,
     /// Every use of the expression is a whole WHERE term that can prove the
     /// predicate of a partial index on this table.
     pub only_proves_partial_index: bool,
@@ -3522,37 +3535,6 @@ impl JoinedTable {
         self.expression_index_usages.clear();
     }
 
-    /// Example: SELECT a+b FROM t WHERE a+b=5 with INDEX ON t(a+b)
-    /// We want to remember that (a+b) is available on an index key and that
-    /// columns a and b are only needed to produce that expression. Later we
-    /// can avoid opening the table cursor if all column references are
-    /// covered by expression keys.
-    pub fn register_expression_index_usage(
-        &mut self,
-        normalized_expr: ast::Expr,
-        columns_mask: ColumnUsedMask,
-        may_be_null_row: bool,
-        proves_partial_index: bool,
-    ) {
-        if columns_mask.is_empty() {
-            return;
-        }
-        if let Some(usage) = self
-            .expression_index_usages
-            .iter_mut()
-            .find(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized_expr))
-        {
-            usage.only_proves_partial_index &= proves_partial_index;
-            return;
-        }
-        self.expression_index_usages.push(ExpressionIndexUsage {
-            normalized_expr: Box::new(normalized_expr),
-            columns_mask,
-            may_be_null_row,
-            only_proves_partial_index: proves_partial_index,
-        });
-    }
-
     /// Returns true if `term` can prove the predicate of a partial index on
     /// this table. A term can prove it only if it filters this table's rows.
     pub(crate) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
@@ -3591,16 +3573,13 @@ impl JoinedTable {
             // `partial_index_predicate_terms`), so it reads no columns. The
             // expression is still evaluated anywhere else, such as inside
             // `(c > 0) = 1`.
+            let index_name = index.name.as_str();
             let matches_where_clause = usage.only_proves_partial_index
-                && index.where_clause.as_ref().is_some_and(|idx_where_clause| {
-                    exprs_are_equivalent(idx_where_clause, &usage.normalized_expr)
-                });
-
-            let index_key_covers_columns = !usage.may_be_null_row
-                && index
-                    .expression_to_index_pos(&usage.normalized_expr)
-                    .is_some();
-            if index_key_covers_columns || matches_where_clause {
+                && usage
+                    .where_clause_indexes
+                    .iter()
+                    .any(|name| name == index_name);
+            if matches_where_clause || usage.key_indexes.iter().any(|name| name == index_name) {
                 any_covered = true;
                 for col_idx in usage.columns_mask.iter() {
                     if col_idx >= coverage_counts.len() {
@@ -4181,6 +4160,7 @@ impl Aggregate {
                 args: _args,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => order_by,
             _ => &[],
         }
@@ -4288,33 +4268,55 @@ impl Window {
         // spawns its own subquery layer, and only the layer that owns a
         // function's rewrite pass populates `WindowFunction::rewritten` —
         // a duplicate layer would emit against un-rewritten expressions.
-        if &self.frame != frame {
-            return false;
-        }
+        self.has_definition(
+            frame,
+            ast.partition_by.iter().map(AsRef::as_ref),
+            ast.order_by.iter().map(|column| {
+                (
+                    column.expr.as_ref(),
+                    column.order.unwrap_or(Self::DEFAULT_SORT_ORDER),
+                    column.nulls,
+                )
+            }),
+        )
+    }
 
-        if self.partition_by.len() != ast.partition_by.len() {
-            return false;
-        }
-        if !self
-            .partition_by
-            .iter()
-            .zip(&ast.partition_by)
-            .all(|(a, b)| exprs_are_equivalent(a, b))
-        {
-            return false;
-        }
+    /// Whether `other` has the same PARTITION BY, ORDER BY and frame, as
+    /// SQLite's sqlite3WindowCompare. A named window and an inline window can
+    /// have the same definition.
+    pub fn has_same_definition(&self, other: &Window) -> bool {
+        self.has_definition(
+            &other.frame,
+            other.partition_by.iter(),
+            other
+                .order_by
+                .iter()
+                .map(|(expr, order, nulls)| (expr, *order, *nulls)),
+        )
+    }
 
-        if self.order_by.len() != ast.order_by.len() {
-            return false;
-        }
-        self.order_by
-            .iter()
-            .zip(&ast.order_by)
-            .all(|((expr_a, order_a, nulls_a), col_b)| {
-                exprs_are_equivalent(expr_a, &col_b.expr)
-                    && *order_a == col_b.order.unwrap_or(Self::DEFAULT_SORT_ORDER)
-                    && *nulls_a == col_b.nulls
-            })
+    /// Whether this window has the given frame, PARTITION BY and ORDER BY.
+    fn has_definition<'a>(
+        &self,
+        frame: &Frame,
+        partition_by: impl ExactSizeIterator<Item = &'a Expr>,
+        order_by: impl ExactSizeIterator<Item = (&'a Expr, SortOrder, Option<ast::NullsOrder>)>,
+    ) -> bool {
+        &self.frame == frame
+            && self.partition_by.len() == partition_by.len()
+            && self
+                .partition_by
+                .iter()
+                .zip(partition_by)
+                .all(|(a, b)| exprs_are_equivalent(a, b))
+            && self.order_by.len() == order_by.len()
+            && self.order_by.iter().zip(order_by).all(
+                |((expr_a, order_a, nulls_a), (expr_b, order_b, nulls_b))| {
+                    exprs_are_equivalent(expr_a, expr_b)
+                        && *order_a == order_b
+                        && *nulls_a == nulls_b
+                },
+            )
     }
 }
 
@@ -4405,6 +4407,9 @@ pub struct NamedWindowDef {
     /// They live here, rather than inside the frame, so taking them
     /// doesn't disturb `user_frame_clause`.
     pub bound: Option<NamedWindowBound>,
+    /// The names in `bound` are bound. The first window function call that
+    /// uses the window binds them (see `bind_named_window`).
+    pub names_bound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4518,41 +4523,6 @@ pub enum SubqueryState {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubqueryPosition {
-    ResultColumn,
-    Where,
-    GroupBy,
-    Having,
-    OrderBy,
-    LimitOffset,
-}
-
-impl SubqueryPosition {
-    /// Returns true if a subquery in this position of the SELECT can be correlated, i.e. if it can reference columns from the outer query.
-    pub fn allow_correlated(&self) -> bool {
-        matches!(
-            self,
-            SubqueryPosition::ResultColumn
-                | SubqueryPosition::Where
-                | SubqueryPosition::GroupBy
-                | SubqueryPosition::Having
-                | SubqueryPosition::OrderBy
-        )
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            SubqueryPosition::ResultColumn => "SELECT list",
-            SubqueryPosition::Where => "WHERE",
-            SubqueryPosition::GroupBy => "GROUP BY",
-            SubqueryPosition::Having => "HAVING",
-            SubqueryPosition::OrderBy => "ORDER BY",
-            SubqueryPosition::LimitOffset => "LIMIT/OFFSET",
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 /// A subquery that is not part of the `FROM` clause.
 /// This is used for subqueries in the WHERE clause, HAVING clause, ORDER BY clause, LIMIT clause, OFFSET clause, etc.
@@ -4566,6 +4536,11 @@ pub struct NonFromClauseSubquery {
     pub correlated: bool,
     pub origin: SubqueryOrigin,
     pub eval_phase: SubqueryEvalPhase,
+    /// The nearest enclosing query whose aggregate the subquery reads,
+    /// counted in queries out from the query of `origin`, and the name of
+    /// that aggregate. A subquery that reads an aggregate of its own query
+    /// (depth 0) runs after the aggregate is computed.
+    pub reads_aggregate: Option<(usize, String)>,
     /// Run after this table, either because a later loop needs fewer calls or
     /// because this table's hash join loads columns the subquery reads.
     pub preferred_eval_after_table: Option<TableInternalId>,

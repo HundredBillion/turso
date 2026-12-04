@@ -236,7 +236,8 @@ pub(crate) enum TypeEnv<'a> {
         resolver: &'a Resolver<'a>,
     },
     /// An expression over the columns of one table, such as an index
-    /// expression read from the schema. Its columns are `SELF_TABLE` columns.
+    /// expression read from the schema. Its columns are `SELF_TABLE` columns
+    /// or names of the table's columns.
     Table {
         table: &'a BTreeTable,
         schema: &'a Schema,
@@ -304,11 +305,22 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    /// The type of a name in a CREATE TYPE body: `value` or a parameter.
-    /// Anywhere else a name is not bound yet.
+    /// The type of a name that is not bound: in a CREATE TYPE body, `value`
+    /// or a parameter, and in an expression over a table that the schema
+    /// reads before it binds it, a column of the table. In a statement a
+    /// name is not bound yet.
     fn name_type(&self, name: &str) -> ExprType {
-        let Self::TypeBody { value, .. } = self else {
-            return ExprType::NotKnownYet;
+        let value = match self {
+            Self::TypeBody { value, .. } => value,
+            // The schema reads an index expression before it binds it.
+            Self::Table { table, schema, .. } => {
+                return table
+                    .get_column(name)
+                    .map_or(ExprType::NotKnownYet, |(_, column)| {
+                        column_type(column, table.is_strict, schema)
+                    })
+            }
+            Self::Statement { .. } => return ExprType::NotKnownYet,
         };
         if name.eq_ignore_ascii_case("value") {
             return value.clone();
@@ -346,7 +358,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             column_reference_type(*table, *column, env).unwrap_or_else(|| affinity_type(expr, env))
         }
         ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
-        ast::Expr::Register { .. } | ast::Expr::Variable(_) => {
+        ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match column_custom_type(expr, env) {
                 Some(ty) => ExprType::Custom {
                     type_def: ty.type_def,
@@ -387,14 +399,14 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             env,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, env),
+        ast::Expr::AggregateOfEnclosingQuery { call, .. } => type_of(call, env),
         ast::Expr::SubqueryResult {
             subquery_id,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs: 1,
-                    ..
-                },
+            query_type: ast::SubqueryType::RowValue {
+                num_regs: 1,
+                column,
+                ..
+            },
             ..
         } => {
             let Some(resolver) = env.resolver() else {
@@ -403,7 +415,7 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             let Some(subquery) = resolver.row_value_subqueries.get(*subquery_id) else {
                 return ExprType::Unknown;
             };
-            match subquery.column(*result_reg_start) {
+            match subquery.column(*column) {
                 Some(column) => column.expr_type.clone(),
                 None => ExprType::Unknown,
             }
@@ -460,7 +472,8 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
             type_name: None, ..
         } => affinity_type(expr, env),
         ast::Expr::Id(name) | ast::Expr::Name(name) => env.name_type(name.as_str()),
-        // Not bound or planned yet: subqueries and `DEFAULT`.
+        // A name or a subquery that is not bound yet, and `DEFAULT`, which is
+        // not bound.
         ast::Expr::Qualified(..)
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Subquery(_)
@@ -503,8 +516,8 @@ pub(crate) fn column_custom_type(expr: &ast::Expr, env: &TypeEnv) -> Option<Colu
             custom_type.as_deref()?,
             env.schema(),
         )),
-        ast::Expr::Variable(variable) => Some(ColumnCustomType::from_type_name(
-            variable.custom_type.as_deref()?,
+        ast::Expr::Parameter(parameter) => Some(ColumnCustomType::from_type_name(
+            parameter.custom_type()?,
             env.schema(),
         )),
         _ => None,
@@ -847,7 +860,7 @@ fn custom_cast_target(name: &str, type_name: &ast::Type, schema: &Schema) -> Opt
 
 /// The arguments written after a type name: `10, 2` in `numeric(10, 2)`.
 #[allow(clippy::vec_box)]
-fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
+pub(crate) fn written_type_params(type_name: &ast::Type) -> Vec<Box<ast::Expr>> {
     match &type_name.size {
         Some(ast::TypeSize::MaxSize(e)) => vec![e.clone()],
         Some(ast::TypeSize::TypeSize(e1, e2)) => vec![e1.clone(), e2.clone()],
@@ -1336,7 +1349,30 @@ pub(crate) fn common_type<'e>(
     exprs: impl Iterator<Item = &'e ast::Expr>,
     env: &TypeEnv,
 ) -> ExprType {
-    common_of_types(exprs.map(|expr| type_of(expr, env)), env.schema())
+    let exprs: Vec<&ast::Expr> = exprs.collect();
+    if let Some(ty) = dialect_common_type(&exprs, env) {
+        return ty;
+    }
+    common_of_types(
+        exprs.into_iter().map(|expr| type_of(expr, env)),
+        env.schema(),
+    )
+}
+
+/// The type that the dialect gives the values of `exprs`, when it decides.
+fn dialect_common_type(exprs: &[&ast::Expr], env: &TypeEnv) -> Option<ExprType> {
+    let resolver = env.resolver()?;
+    let chosen = resolver
+        .catalog
+        .dialect
+        .choose_common_type("CASE", &|| {
+            exprs
+                .iter()
+                .map(|expr| super::common_type_input(expr, env))
+                .collect()
+        })
+        .ok()??;
+    Some(cast_type(&chosen, resolver.schema()))
 }
 
 /// The type of the operand `expr`, whose type is `ty`, as a dialect sees it.
@@ -1439,6 +1475,7 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
     CastSource::Typed(type_ref_of_name(
         &column.ty_str,
         column.array_dimensions(),
+        column_modifiers(column),
         schema,
     ))
 }
@@ -1447,7 +1484,7 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
 /// A parameter has no type of its own, as a string literal has none.
 pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -> CastSource {
     let ty = type_of(expr, env);
-    let is_parameter = matches!(without_wrappers(expr), ast::Expr::Variable(_));
+    let is_parameter = matches!(without_wrappers(expr), ast::Expr::Parameter(_));
     if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
         return CastSource::Untyped;
     }
@@ -1460,6 +1497,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         CastSource::Typed(TypeRef {
             identity,
             array_dimensions,
+            modifiers: Vec::new(),
         })
     };
     let named = |name: &str| typed(TypeIdentity::Name(name.to_string()), 0);
@@ -1485,9 +1523,24 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
     }
 }
 
-/// The type written as `name`, with `array_dimensions` dimensions: the
-/// registered type of that name when the schema has one.
-pub(crate) fn type_ref_of_name(name: &str, array_dimensions: u32, schema: &Schema) -> TypeRef {
+/// The modifiers that `column` is declared with.
+pub(crate) fn column_modifiers(column: &crate::schema::Column) -> Vec<ast::Expr> {
+    column
+        .ty_params
+        .iter()
+        .map(|param| (**param).clone())
+        .collect()
+}
+
+/// The type written as `name`, with `array_dimensions` dimensions and the
+/// modifiers `modifiers`: the registered type of that name when the schema has
+/// one.
+pub(crate) fn type_ref_of_name(
+    name: &str,
+    array_dimensions: u32,
+    modifiers: Vec<ast::Expr>,
+    schema: &Schema,
+) -> TypeRef {
     let identity = match schema.get_type_def_unchecked(name) {
         Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
         None => TypeIdentity::Name(name.to_string()),
@@ -1495,6 +1548,7 @@ pub(crate) fn type_ref_of_name(name: &str, array_dimensions: u32, schema: &Schem
     TypeRef {
         identity,
         array_dimensions,
+        modifiers,
     }
 }
 
@@ -1766,9 +1820,7 @@ mod tests {
             (cast(int(1), ty("BLOB")), builtin(BuiltinType::Blob)),
             (cast(int(1), ty("cents")), custom("cents", &[])),
             (cast(int(1), numeric(10, 2)), custom("numeric", &[10, 2])),
-            // numeric needs a precision and a scale, so without them this is
-            // SQLite's NUMERIC.
-            (cast(int(1), ty("numeric")), builtin(BuiltinType::Numeric)),
+            (cast(int(1), ty("numeric")), custom("numeric", &[])),
             (
                 cast(int(1), array_of("cents", 1)),
                 ExprType::array(custom("cents", &[]), 1),
@@ -1929,7 +1981,6 @@ mod tests {
                 binary(cents(1), Operator::BitwiseAnd, int(1)),
                 ExprType::Unknown,
             ),
-            (neg(cast(int(1), numeric(10, 2))), custom("numeric", &[])),
             (
                 neg(cast(int(1), ty("smallint"))),
                 builtin(BuiltinType::Integer),
@@ -2095,6 +2146,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -2143,12 +2195,75 @@ mod tests {
         }
     }
 
+    /// A numeric type that has the parameters, the order and the operators of
+    /// the PostgreSQL numeric.
+    #[derive(Debug)]
+    struct TestNumeric;
+
+    impl crate::types::Type for TestNumeric {
+        fn name(&self) -> &str {
+            "numeric"
+        }
+
+        fn params(&self) -> Vec<ast::TypeParam> {
+            ["precision", "scale"]
+                .map(|name| ast::TypeParam {
+                    name: name.to_string(),
+                    ty: Some("integer".to_string()),
+                })
+                .to_vec()
+        }
+
+        fn base(&self) -> &str {
+            "blob"
+        }
+
+        fn params_optional(&self) -> bool {
+            true
+        }
+
+        fn range_offsets(&self) -> crate::schema::RangeOffsets {
+            crate::schema::RangeOffsets::Numeric
+        }
+
+        fn ordering(&self) -> Option<crate::type_ordering::TypeOrdering> {
+            Some(crate::type_ordering::TypeOrdering::numeric())
+        }
+
+        fn operator_signatures(&self) -> Vec<crate::schema::OperatorSignature> {
+            use crate::schema::{OperatorArg, OperatorSignature};
+            let mut signatures: Vec<OperatorSignature> = ["+", "-", "*", "/", "%"]
+                .into_iter()
+                .flat_map(|op| {
+                    [
+                        [OperatorArg::Value, OperatorArg::Value],
+                        [OperatorArg::Value, OperatorArg::Exact],
+                        [OperatorArg::Exact, OperatorArg::Value],
+                    ]
+                    .map(|args| OperatorSignature {
+                        op,
+                        args: args.to_vec(),
+                        func: Some("pg_numeric_add".to_string()),
+                        result: Some("numeric"),
+                    })
+                })
+                .collect();
+            signatures.push(OperatorSignature {
+                op: "-",
+                args: vec![OperatorArg::Value],
+                func: Some("pg_numeric_neg".to_string()),
+                result: Some("numeric"),
+            });
+            signatures
+        }
+    }
+
     /// The built-in types numeric and smallint, and the user type `cents`.
     fn test_schema() -> Schema {
         let mut schema = SchemaBuilder::new()
             .unwrap()
             .custom_types(true)
-            .type_def("numeric", Arc::new(builtin_type("numeric")))
+            .type_def("numeric", Arc::new(TypeDef::builtin(&TestNumeric).unwrap()))
             .type_def("smallint", Arc::new(builtin_type("smallint")))
             .build();
         let sql = "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100";

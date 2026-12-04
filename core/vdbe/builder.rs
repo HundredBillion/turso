@@ -133,6 +133,7 @@ enum DmlColumnRegisters {
     },
     Indexed {
         column_regs: Vec<usize>,
+        rowid_reg: Option<usize>,
     },
 }
 
@@ -194,6 +195,7 @@ impl DmlColumnContext {
 
     pub fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
+        rowid_reg: Option<usize>,
         form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
@@ -205,7 +207,10 @@ impl DmlColumnContext {
             }
         }
         Self {
-            registers: DmlColumnRegisters::Indexed { column_regs },
+            registers: DmlColumnRegisters::Indexed {
+                column_regs,
+                rowid_reg,
+            },
             rowid_alias_col,
             form,
         }
@@ -240,7 +245,15 @@ impl DmlColumnContext {
                     layout.to_register(*base_reg, col_idx)
                 }
             }
-            DmlColumnRegisters::Indexed { column_regs } => column_regs[col_idx],
+            DmlColumnRegisters::Indexed { column_regs, .. } => column_regs[col_idx],
+        }
+    }
+
+    /// The register of the row's rowid, when the statement gave one.
+    pub fn rowid_reg(&self) -> Option<usize> {
+        match &self.registers {
+            DmlColumnRegisters::Layout { rowid_reg, .. } => Some(*rowid_reg),
+            DmlColumnRegisters::Indexed { rowid_reg, .. } => *rowid_reg,
         }
     }
 }
@@ -793,22 +806,31 @@ macro_rules! emit_explain {
 }
 
 impl ProgramBuilder {
-    /// Register an `ast::Variable` in the parameter list. Returns the
+    /// Register an `ast::Parameter` in the parameter list. Returns the
     /// `NonZeroUsize` index for use in `Insn::Variable`.
-    // Translation registers each variable of a statement two times, and a
-    // multirow INSERT can have thousands of variables.
+    // Translation registers each parameter of a statement two times, and a
+    // multirow INSERT can have thousands of parameters.
     #[inline]
-    pub fn register_variable(&mut self, variable: &ast::Variable) -> NonZeroUsize {
-        let index = usize::try_from(variable.index.get())
-            .expect("u32 variable index must fit into usize")
+    pub fn register_parameter(&mut self, parameter: &ast::Parameter) -> NonZeroUsize {
+        let index = usize::try_from(parameter.index.get())
+            .expect("u32 parameter index must fit into usize")
             .try_into()
-            .expect("variable index must be non-zero");
-        if let Some(name) = variable.name.as_deref() {
-            self.parameters.push_named_at(name, index);
-        } else if variable.numbered {
-            self.parameters.push_numbered(index);
-        } else {
-            self.parameters.push_index(index);
+            .expect("parameter index must be non-zero");
+        match &parameter.kind {
+            ast::ParameterKind::Named(name) => {
+                self.parameters.push_named_at(name.as_ref(), index);
+            }
+            ast::ParameterKind::Numbered => {
+                self.parameters.push_numbered(index);
+            }
+            ast::ParameterKind::Anonymous => {
+                self.parameters.push_index(index);
+            }
+            ast::ParameterKind::CallerColumn { .. } => {
+                unreachable!(
+                    "a statement does not bind a column of its caller: the Param opcode reads it"
+                )
+            }
         }
         index
     }

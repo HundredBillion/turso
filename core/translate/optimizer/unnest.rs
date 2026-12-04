@@ -517,11 +517,10 @@ fn try_rewrite_single_value_aggregate(
     let outer_tables = inner_plan.table_references.outer_query_refs();
     if outer_tables.iter().any(|outer_table| {
         outer_table.is_used()
-            && (outer_table.scope_depth != 0
-                || plan
-                    .table_references
-                    .find_joined_table_by_internal_id(outer_table.internal_id)
-                    .is_none())
+            && plan
+                .table_references
+                .find_joined_table_by_internal_id(outer_table.internal_id)
+                .is_none()
     }) {
         return Ok(None);
     }
@@ -1202,6 +1201,7 @@ fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 

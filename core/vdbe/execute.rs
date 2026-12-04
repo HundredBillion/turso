@@ -23,10 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::Ident;
-use crate::schema::{
-    render_gencol_expr_sql_with_new_names, ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL,
-    SCHEMA_TABLE_NAME,
-};
+use crate::schema::{ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -98,7 +95,6 @@ use std::any::Any;
 use std::str::FromStr;
 use std::{
     cell::Cell,
-    num::NonZero,
     sync::{atomic::Ordering, Arc},
 };
 use turso_macros::turso_debug_assert;
@@ -3053,7 +3049,7 @@ pub fn op_array_decode(
     let text = match val {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
         Value::Blob(b) => {
-            serialize_array_from_blob(b, connection.dialect().as_ref(), *element_output)?
+            serialize_array_from_blob(b, connection.dialect().as_ref(), element_output.clone())?
         }
         _ => {
             // Not a blob — leave as-is (might be text from a function result)
@@ -3078,7 +3074,7 @@ pub fn op_value_output(
 
     let val = state.registers[*reg].get_value();
     if !matches!(val, Value::Null) {
-        let text = output(val)?;
+        let text = output.write(val)?;
         state.registers.set_text(*reg, Text::new(text))?;
     }
 
@@ -6138,9 +6134,9 @@ fn finish_subprogram(
     }
 
     // Only end trigger execution for normal completion. Error paths
-    // already called end_trigger_execution() via abort() in the subprogram.
+    // already called `executing_triggers.pop()` via abort() in the subprogram.
     if is_trigger && !subprogram_aborted {
-        connection.end_trigger_execution();
+        connection.executing_triggers.pop();
     }
 
     // Restore last_insert_rowid after trigger execution, per SQLite semantics:
@@ -6234,7 +6230,7 @@ pub fn op_program(
                 // and save last_insert_rowid so it can be restored after the trigger finishes.
                 let (is_trigger, saved_last_insert_rowid, saved_last_changes_value) =
                     if let Some(ref trigger) = statement.get_trigger() {
-                        connection.start_trigger_execution(trigger.clone());
+                        connection.executing_triggers.push(trigger.clone());
                         (
                             true,
                             Some(connection.last_insert_rowid()),
@@ -6243,14 +6239,6 @@ pub fn op_program(
                     } else {
                         (false, None, None)
                     };
-
-                // Copy parameter values from parent registers into the subprogram's parameters.
-                for (param_idx, &parent_reg) in param_registers.iter().enumerate() {
-                    let value = state.registers[parent_reg].get_value().clone();
-                    let param_index = NonZero::<usize>::new(param_idx + 1)
-                        .expect("param_idx + 1 should be non-zero");
-                    statement.bind_at(param_index, value)?;
-                }
 
                 // Move the parent statement's immediate FK violation counter
                 // into the subprogram so FK actions and triggers decrement and
@@ -6273,7 +6261,7 @@ pub fn op_program(
             } => {
                 let mut raise_ignore = false;
                 // Track whether the subprogram aborted with an error. When abort()
-                // runs inside the subprogram, it already calls end_trigger_execution(),
+                // runs inside the subprogram, it already calls `executing_triggers.pop()`,
                 // so we must not call it again after the loop.
                 let mut subprogram_aborted = false;
                 loop {
@@ -6286,7 +6274,10 @@ pub fn op_program(
                         .get_or_insert_with(|| StatementTimes::new(now, connection));
                     statement.set_statement_times(times);
                     statement.set_query_deadline(state.query_deadline);
-                    let res = statement.step_subprogram();
+                    let res = statement.step_subprogram_with_caller_registers(
+                        &mut state.registers,
+                        param_registers,
+                    );
                     match res {
                         Ok(step_result) => match step_result {
                             StepResult::Done => break,
@@ -10686,7 +10677,7 @@ pub fn op_function(
     );
     let start_reg = &(*start_reg as usize);
     let dest = &(*dest as usize);
-    let arg_count = func.arg_count;
+    let arg_count = func.arg_count as usize;
 
     match &func.func {
         #[cfg(feature = "json")]
@@ -10995,6 +10986,7 @@ pub fn op_function(
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
                 collation: &func.collation,
+                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
             };
             let value = connection.dialect_ref().call_scalar(
                 &context,
@@ -11068,6 +11060,7 @@ pub fn op_function(
                 clock: &clock,
                 statement_times: Cell::from_mut(&mut state.statement_times),
                 collation: &func.collation,
+                pure_call: func.pure_call.map(crate::translate::expr::pure_call_place),
             };
             let value = return_if_io!(
                 state,
@@ -11254,7 +11247,7 @@ pub fn op_function(
                                 if_not_exists,
                                 idx_name,
                                 columns,
-                                where_clause,
+                                mut where_clause,
                                 using,
                                 with_clause,
                             } => {
@@ -11262,6 +11255,14 @@ pub fn op_function(
 
                                 if rename_from != table_name {
                                     break 'sql None;
+                                }
+
+                                // Like SQLite, rename the table in column
+                                // references such as `t.b` in the WHERE of a
+                                // partial index. Else the index no longer binds.
+                                // Index expressions cannot have such references.
+                                if let Some(expr) = where_clause.as_deref_mut() {
+                                    rewrite_check_expr_table_refs(expr, &rename_from, &rename_to);
                                 }
 
                                 Some(
@@ -15552,7 +15553,7 @@ fn op_parse_schema_step(state: &mut ProgramState, conn: &Arc<Connection>) -> Ins
                     }
                     // The schema already holds every stored type.
                     schema.populate_types_views_then_indices(
-                        dialect.as_ref(),
+                        &dialect,
                         &syms,
                         &[],
                         unbuilt,
@@ -16210,6 +16211,24 @@ pub fn op_variable(
     state
         .registers
         .set_value(*dest, state.get_parameter(*index));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub fn op_param(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(Param { index, dest }, insn);
+    let value = state
+        .caller
+        .as_ref()
+        .expect("only a subprogram has a Param opcode, and its caller lends its registers")
+        .parameter(*index);
+    state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -17219,6 +17238,10 @@ pub fn op_rename_table(
             indexes.iter_mut().for_each(|index| {
                 let index = Arc::make_mut(index);
                 normalized_to.clone_into(&mut index.table_name);
+                // Keep the partial index WHERE the same as its stored SQL.
+                if let Some(expr) = index.where_clause.as_deref_mut() {
+                    rewrite_check_expr_table_refs(expr, &normalized_from, &normalized_to);
+                }
                 if let Some(name) = crate::util::renamed_automatic_index_name(
                     index.name.as_str(),
                     &mangled_from,
@@ -17552,32 +17575,6 @@ pub fn op_drop_column(
             .clone()
     });
 
-    conn.with_database_schema_mut(*db, |schema| -> Result<()> {
-        let table = schema
-            .table_mut(*namespace, &normalized_table_name)
-            .expect("table being renamed should be in schema");
-
-        let table = Arc::make_mut(table);
-
-        let Table::BTree(btree) = table else {
-            panic!("only btree tables can be renamed");
-        };
-
-        let btree = Arc::make_mut(btree);
-        btree.columns_mut().remove(*column_index);
-        // Remove column-level CHECK constraints for the dropped column
-        let col_name = column_name.clone();
-        btree.check_constraints.retain(|c| {
-            c.column
-                .as_ref()
-                .is_none_or(|col| normalize_ident(col) != normalize_ident(&col_name))
-        });
-        btree.drop_foreign_keys_of_column(&column_name);
-
-        btree.shift_generated_column_indices_after_drop(*column_index)?;
-        Ok(())
-    })??;
-
     conn.with_schema(*db, |schema| -> crate::Result<()> {
         for index in schema.indices_including_backing(*namespace, &normalized_table_name) {
             if index
@@ -17593,34 +17590,40 @@ pub fn op_drop_column(
         Ok(())
     })?;
 
-    // Shift left pos_in_table in all indexes, and self-table placeholders in generated column
-    // expressions, to account for the dropped column. For example, if the dropped column had index
-    // 2, then anything that was indexed on column 3 or higher should be decremented by 1.
-    conn.with_database_schema_mut(*db, |schema| -> Result<()> {
-        for index in schema.indices_of_table_mut(*namespace, &normalized_table_name) {
-            let index = Arc::make_mut(index);
-            for index_column in index.columns.iter_mut() {
-                if index_column.pos_in_table != EXPR_INDEX_SENTINEL
-                    && index_column.pos_in_table > *column_index
-                {
-                    index_column.pos_in_table -= 1;
-                }
-                if let Some(ref mut expr) = index_column.expr {
-                    crate::translate::expr::walk_expr_mut(expr, &mut |e| {
-                        if let ast::Expr::Column {
-                            table, column: c, ..
-                        } = e
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(*db, |schema| {
+        schema.alter_table(
+            *namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+            |btree, indexes| {
+                btree.columns_mut().remove(*column_index);
+                // Remove column-level CHECK constraints for the dropped column
+                btree.check_constraints.retain(|c| {
+                    c.column
+                        .as_ref()
+                        .is_none_or(|col| normalize_ident(col) != normalize_ident(&column_name))
+                });
+                btree.drop_foreign_keys_of_column(&column_name);
+
+                // Shift left pos_in_table in all indexes to account for the dropped column.
+                // For example, if the dropped column had index 2, then anything that was
+                // indexed on column 3 or higher should be decremented by 1. The expressions
+                // of an index are as written, and alter_table binds them again.
+                for index in indexes {
+                    let index = Arc::make_mut(index);
+                    for index_column in index.columns.iter_mut() {
+                        if index_column.pos_in_table != EXPR_INDEX_SENTINEL
+                            && index_column.pos_in_table > *column_index
                         {
-                            if table.is_self_table() && *c > *column_index {
-                                *c -= 1;
-                            }
+                            index_column.pos_in_table -= 1;
                         }
-                        Ok(crate::translate::expr::WalkControl::Continue)
-                    })?;
+                    }
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     })??;
 
     conn.with_schema(*db, |schema| -> crate::Result<()> {
@@ -17739,27 +17742,24 @@ pub fn op_add_column(
     let new_check_constraints = data.check_constraints.try_to_vec()?;
     let new_foreign_keys = data.foreign_keys.try_to_vec()?;
 
-    conn.with_database_schema_mut(data.db, |schema| -> Result<()> {
-        let table_ref = schema
-            .table_mut(data.namespace, &normalized_table_name)
-            .expect("table being altered should be in schema");
+    let dialect = conn.dialect();
+    conn.with_database_schema_mut(data.db, |schema| {
+        schema.alter_table(
+            data.namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+            |btree, _| {
+                btree.columns_mut().try_push(data.column.clone())?;
+                // Update CHECK constraints to include any constraints from the new column
+                btree.check_constraints = new_check_constraints;
+                // Update foreign keys to include any FK constraints from the new column
+                btree.foreign_keys = new_foreign_keys;
 
-        let table_ref = Arc::make_mut(table_ref);
-
-        let crate::schema::Table::BTree(btree) = table_ref else {
-            panic!("only btree tables can have columns added");
-        };
-
-        let btree = Arc::make_mut(btree);
-        btree.columns_mut().try_push(data.column.clone())?;
-        // Update CHECK constraints to include any constraints from the new column
-        btree.check_constraints = new_check_constraints;
-        // Update foreign keys to include any FK constraints from the new column
-        btree.foreign_keys = new_foreign_keys;
-
-        // Resolve generated column expressions and update virtual column metadata
-        btree.prepare_generated_columns()?;
-        Ok(())
+                // Resolve generated column expressions and update virtual column metadata
+                btree.prepare_generated_columns()
+            },
+        )
     })??;
 
     state.pc += 1;
@@ -17879,140 +17879,135 @@ pub fn op_alter_column(
         Vec::new()
     };
 
+    let dialect = conn.dialect();
     conn.with_database_schema_mut(*db, |schema| -> Result<()> {
-        let (table_arc, indexes) = schema
-            .table_with_indices_mut(*namespace, &normalized_table_name)
-            .expect("table being ALTERed should be in schema");
-        let table = Arc::make_mut(table_arc);
-
-        let Table::BTree(ref mut btree_arc) = table else {
-            panic!("only btree tables can be altered");
-        };
-        let btree = Arc::make_mut(btree_arc);
-
-        // Rename the key column before columns_mut(), whose drop rebuilds the
-        // WITHOUT ROWID key order from primary_key_columns by name.
-        for (pk_name, _ord) in &mut btree.primary_key_columns {
-            if pk_name.eq_ignore_ascii_case(&old_column_name) {
-                pk_name.clone_from(&new_name);
-            }
-        }
-
-        if *rename {
-            btree.columns_mut()[*column_index].name = Some(new_name.clone());
-
-            // Refresh the cached sql in generated columns
-            let column_count = btree.columns().len();
-            for i in 0..column_count {
-                let cols_view = btree.columns();
-                if let Some(new_sql) = cols_view[i]
-                    .generated_expr()
-                    .map(|expr| render_gencol_expr_sql_with_new_names(expr, cols_view))
-                    .transpose()?
-                {
-                    btree.columns_mut()[i].set_generated_original_sql(new_sql)
-                }
-            }
-        } else {
-            btree.columns_mut()[*column_index] = new_column.clone();
-        }
-
-        btree.prepare_generated_columns()?;
-
-        // Update this table's indexes that reference the old column.
-        for idx in indexes {
-            let idx = Arc::make_mut(idx);
-            for ic in &mut idx.columns {
-                if let Some(expr) = &mut ic.expr {
-                    rename_identifiers(expr.as_mut(), &old_column_name, &new_name);
-                    if ic.pos_in_table == crate::schema::EXPR_INDEX_SENTINEL {
-                        ic.name = expr.to_string();
+        schema.alter_table(
+            *namespace,
+            &normalized_table_name,
+            &dialect,
+            &conn.syms.read(),
+            |btree, indexes| {
+                // Rename the key column before columns_mut(), whose drop rebuilds the
+                // WITHOUT ROWID key order from primary_key_columns by name.
+                for (pk_name, _ord) in &mut btree.primary_key_columns {
+                    if pk_name.eq_ignore_ascii_case(&old_column_name) {
+                        pk_name.clone_from(&new_name);
                     }
                 }
-                if ic.pos_in_table != crate::schema::EXPR_INDEX_SENTINEL {
-                    let table_column = btree
-                        .columns()
-                        .get(ic.pos_in_table)
-                        .expect("indexed column position should exist");
-                    if let Some(name) = &table_column.name {
-                        ic.name.clone_from(name);
+
+                let old_col_normalized = normalize_ident(&old_column_name);
+                for column in btree.columns_mut().iter_mut() {
+                    if let Some(expr) = column.generated_expr_mut() {
+                        rename_identifiers(expr, &old_col_normalized, &new_name);
                     }
-                    ic.default.clone_from(&table_column.default);
-                    ic.expr = table_column
-                        .generated_expr()
-                        .map(|expr| Box::new(expr.clone()));
                 }
-            }
-            // Update partial index WHERE clause column references
-            if let Some(ref mut wc) = idx.where_clause {
-                rename_identifiers(wc, &old_column_name, &new_name);
-            }
-            if let Some((_, attachment)) = renamed_index_methods
-                .iter()
-                .find(|(name, _)| name == idx.name.as_str())
-            {
-                idx.index_method = Some(attachment.clone());
-            }
-        }
-
-        // Update the UNIQUE/PRIMARY KEY lists and this table's FOREIGN KEY child columns
-        btree.rename_column_in_keys(&old_column_name, &new_name);
-
-        // Update CHECK constraint expressions to reference the new column name
-        let old_col_normalized = normalize_ident(&old_column_name);
-        for check in &mut btree.check_constraints {
-            rename_identifiers(&mut check.expr, &old_col_normalized, &new_name);
-            // The captured source text no longer matches the rewritten
-            // expression.
-            check.source = None;
-            if let Some(ref mut col) = check.column {
-                if col.eq_ignore_ascii_case(&old_column_name) {
-                    col.clone_from(&new_name);
+                if *rename {
+                    btree.columns_mut()[*column_index].name = Some(new_name.clone());
+                } else {
+                    btree.columns_mut()[*column_index] = new_column.clone();
                 }
-            }
-        }
 
-        // Maintain rowid-alias bit after change/rename (INTEGER PRIMARY KEY)
-        if !*rename {
-            // recompute alias from `new_column`
-            btree.columns_mut()[*column_index].set_rowid_alias(new_column.is_rowid_alias());
+                btree.prepare_generated_columns()?;
 
-            btree
-                .check_constraints
-                .retain(|check| check.column.as_deref() != Some(new_name.as_str()));
-            for constraint in &definition.constraints {
-                if let ast::ColumnConstraint::Check { expr, source } = &constraint.constraint {
+                // Update this table's indexes that reference the old column.
+                for idx in indexes {
+                    let idx = Arc::make_mut(idx);
+                    for ic in &mut idx.columns {
+                        if let Some(expr) = &mut ic.expr {
+                            rename_identifiers(expr.as_mut(), &old_column_name, &new_name);
+                            if ic.pos_in_table == crate::schema::EXPR_INDEX_SENTINEL {
+                                ic.name = expr.to_string();
+                            }
+                        }
+                        if ic.pos_in_table != crate::schema::EXPR_INDEX_SENTINEL {
+                            let table_column = btree
+                                .columns()
+                                .get(ic.pos_in_table)
+                                .expect("indexed column position should exist");
+                            if let Some(name) = &table_column.name {
+                                ic.name.clone_from(name);
+                            }
+                            ic.default.clone_from(&table_column.default);
+                            ic.expr = table_column
+                                .generated_expr()
+                                .map(|expr| Box::new(expr.clone()));
+                        }
+                    }
+                    // Update partial index WHERE clause column references
+                    if let Some(ref mut wc) = idx.where_clause {
+                        rename_identifiers(wc, &old_column_name, &new_name);
+                    }
+                    if let Some((_, attachment)) = renamed_index_methods
+                        .iter()
+                        .find(|(name, _)| name == idx.name.as_str())
+                    {
+                        idx.index_method = Some(attachment.clone());
+                    }
+                }
+
+                // Update the UNIQUE/PRIMARY KEY lists and this table's FOREIGN KEY child columns
+                btree.rename_column_in_keys(&old_column_name, &new_name);
+
+                // Update CHECK constraint expressions to reference the new column name
+                for check in &mut btree.check_constraints {
+                    rename_identifiers(&mut check.expr, &old_col_normalized, &new_name);
+                    // The captured source text no longer matches the rewritten
+                    // expression.
+                    check.source = None;
+                    if let Some(ref mut col) = check.column {
+                        if col.eq_ignore_ascii_case(&old_column_name) {
+                            col.clone_from(&new_name);
+                        }
+                    }
+                }
+
+                // Maintain rowid-alias bit after change/rename (INTEGER PRIMARY KEY)
+                if !*rename {
+                    // recompute alias from `new_column`
+                    btree.columns_mut()[*column_index].set_rowid_alias(new_column.is_rowid_alias());
+
                     btree
                         .check_constraints
-                        .push(crate::schema::CheckConstraint::new(
-                            constraint.name.as_ref(),
-                            expr,
-                            source.as_deref(),
-                            Some(&new_name),
-                        ));
+                        .retain(|check| check.column.as_deref() != Some(new_name.as_str()));
+                    for constraint in &definition.constraints {
+                        if let ast::ColumnConstraint::Check { expr, source } =
+                            &constraint.constraint
+                        {
+                            btree
+                                .check_constraints
+                                .push(crate::schema::CheckConstraint::new(
+                                    constraint.name.as_ref(),
+                                    expr,
+                                    source.as_deref(),
+                                    Some(&new_name),
+                                ));
+                        }
+                    }
+                    btree.check_constraints.extend(domain_checks);
+                    if domain_not_null {
+                        btree.columns_mut()[*column_index].set_notnull(true);
+                    }
                 }
-            }
-            btree.check_constraints.extend(domain_checks);
-            if domain_not_null {
-                btree.columns_mut()[*column_index].set_notnull(true);
-            }
-        }
 
-        // Update this table's OWN foreign keys: if self-referencing, rename the
-        // parent column too (child columns were renamed above)
-        for fk_arc in &mut btree.foreign_keys {
-            if fk_arc.parent_namespace != *namespace
-                || normalize_ident(fk_arc.parent_table.as_str()) != normalized_table_name
-            {
-                continue;
-            }
-            let fk = Arc::make_mut(fk_arc);
-            for pc in &mut fk.parent_columns {
-                if pc.eq_ignore_ascii_case(&old_column_name) {
-                    pc.clone_from(&new_name);
+                // Update this table's OWN foreign keys: if self-referencing, rename the
+                // parent column too (child columns were renamed above)
+                for fk_arc in &mut btree.foreign_keys {
+                    if fk_arc.parent_namespace != *namespace
+                        || normalize_ident(fk_arc.parent_table.as_str()) != normalized_table_name
+                    {
+                        continue;
+                    }
+                    let fk = Arc::make_mut(fk_arc);
+                    for pc in &mut fk.parent_columns {
+                        if pc.eq_ignore_ascii_case(&old_column_name) {
+                            pc.clone_from(&new_name);
+                        }
+                    }
                 }
-            }
-        }
+
+                Ok(())
+            },
+        )?;
 
         // fix OTHER tables, of any namespace, that reference this table as parent
         let references_altered_table = |fk: &ForeignKey| {
