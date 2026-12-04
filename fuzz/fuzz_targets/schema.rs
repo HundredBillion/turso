@@ -4,7 +4,7 @@ use std::{error::Error, sync::Arc};
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::{fuzz_target, Corpus};
-use turso_core::ConnectOpts;
+use turso_core::{ConnectOpts, SessionRole};
 use turso_sqlite::SqliteDialect;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

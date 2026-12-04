@@ -6,8 +6,8 @@ use crate::common::{limbo_exec_rows, sqlite_exec_rows, TempDatabase};
 use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
 use rusqlite::StatementStatus;
-use turso_core::vdbe::StepResult;
 use turso_core::StatementStatusCounter;
+use turso_core::{vdbe::StepResult, SessionRole};
 use turso_core::{ConnectOpts, Database, LimboError};
 
 /// Helper: step a statement through IO until it returns Row or Done.

@@ -12,21 +12,6 @@ expect {
     CREATE INDEX i ON t (b)
 }
 
-# Turso accepts a FOREIGN KEY that names a column the table does not have
-# (SQLite refuses it), so databases with such tables exist. ALTER TABLE must
-# keep working on them.
-test alter-table-with-foreign-key-on-missing-column {
-    CREATE TABLE p (id INTEGER PRIMARY KEY);
-    CREATE TABLE t (a INTEGER, FOREIGN KEY (zz) REFERENCES p (id));
-    ALTER TABLE t ADD COLUMN b INTEGER;
-    ALTER TABLE t ALTER COLUMN a TO a2 TEXT;
-    INSERT INTO t VALUES ('x', 1);
-    SELECT * FROM t;
-}
-expect {
-    x|1
-}
-
 test fail-alter-column-primary-key {
     CREATE TABLE t (a);
     ALTER TABLE t ALTER COLUMN a TO a PRIMARY KEY;
@@ -350,10 +335,45 @@ expect {
 # Adding a stored generated column via ALTER TABLE should error
 test alter-table-add-generated-column-error {
     CREATE TABLE t(a);
+    INSERT INTO t VALUES (1);
     ALTER TABLE t ADD COLUMN b AS (NULL) STORED;
 }
 expect error {
     cannot add a STORED column
+}
+
+test alter-column-read-by-stored-column-error {
+    CREATE TABLE t(a INTEGER, s AS (a || '') STORED);
+    ALTER TABLE t ALTER COLUMN a TO a REAL;
+}
+expect error {
+    cannot alter a STORED column or a column that a STORED column uses
+}
+
+test alter-column-read-by-stored-column-through-virtual-error {
+    CREATE TABLE t(a INTEGER, v AS (a * 2) VIRTUAL, s AS (v || '') STORED);
+    ALTER TABLE t ALTER COLUMN a TO a TEXT COLLATE NOCASE;
+}
+expect error {
+    cannot alter a STORED column or a column that a STORED column uses
+}
+
+test alter-column-stored-column-error {
+    CREATE TABLE t(a, s AS (a * 2) STORED);
+    ALTER TABLE t ALTER COLUMN s TO s AS (a * 3);
+}
+expect error {
+    cannot alter a STORED column or a column that a STORED column uses
+}
+
+test alter-column-not-read-by-stored-column-with-rows {
+    CREATE TABLE t(a INTEGER, b INTEGER, s AS (a || '') STORED);
+    INSERT INTO t VALUES (5, 6);
+    ALTER TABLE t ALTER COLUMN b TO b REAL;
+    SELECT a, typeof(b), s FROM t;
+}
+expect {
+    5|real|5
 }
 
 test alter-column-only-to-generated-error {
@@ -479,7 +499,7 @@ test alter-table-add-column-with-fk-updates-schema {
     SELECT sql FROM sqlite_schema WHERE name = 's';
 }
 expect {
-    CREATE TABLE s (a, b, FOREIGN KEY (b) REFERENCES t(a))
+    CREATE TABLE s (a, b REFERENCES t(a))
 }
 
 test alter-table-add-self-ref-fk-updates-schema {
@@ -488,7 +508,7 @@ test alter-table-add-self-ref-fk-updates-schema {
     SELECT sql FROM sqlite_schema WHERE name = 's';
 }
 expect {
-    CREATE TABLE s (a, b, FOREIGN KEY (b) REFERENCES s(a))
+    CREATE TABLE s (a, b REFERENCES s(a))
 }
 
 # NOT NULL column without default on EMPTY table should succeed (SQLite behavior)

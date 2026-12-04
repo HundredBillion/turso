@@ -133,7 +133,7 @@ A new column added with ADD COLUMN must satisfy these requirements:
 | `CURRENT_TIME`, `CURRENT_DATE`, `CURRENT_TIMESTAMP` defaults require an empty table | These non-deterministic values cannot be retroactively applied to existing rows |
 | CHECK constraints require an empty table | The constraint cannot be validated against existing rows |
 | No duplicate column name | The column name must not already exist in the table |
-| No `STORED` generated column | Only virtual [generated columns](/docs/sql-reference/statements/create-table#generated-always-as) can be added |
+| No `STORED` generated column on a table with rows | A `STORED` [generated column](/docs/sql-reference/statements/create-table#generated-always-as) can be added only to an empty table |
 | STRICT tables require an explicit type | The column type must be a valid STRICT type |
 | Virtual generated columns on STRICT tables must type-check against existing rows | If any existing row computes a value that cannot be losslessly stored under the declared type, the statement fails with `type mismatch on DEFAULT` |
 
@@ -207,8 +207,11 @@ A column cannot be dropped if any of the following conditions are true:
 | The column is named in a partial index WHERE clause | Cannot drop column used in partial index |
 | The column is referenced in a CHECK constraint belonging to another column or the table | Cannot drop column used in CHECK constraint |
 | The column is referenced by a foreign key in another table | Cannot drop column used in foreign key |
+| The column is named in a `FOREIGN KEY (...)` table constraint of the table | Unknown column in foreign key definition |
 | The table has only one column | Cannot drop the last remaining column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
+
+A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
 ### Examples
 
@@ -258,6 +261,8 @@ ALTER TABLE t ALTER COLUMN id TO k TEXT;
 ```
 
 Use `RENAME COLUMN` to rename such a column. A `PRIMARY KEY` or `UNIQUE` constraint written after the columns, such as `PRIMARY KEY (a)`, is kept, but a column in a table-level `PRIMARY KEY` cannot change between `INTEGER` and another type.
+
+A `STORED` generated column cannot be altered, and neither can a column that a `STORED` column reads, directly or through other generated columns.
 
 ### Example
 
