@@ -2,7 +2,11 @@ use crate::common::ExecRows;
 use asserting::prelude::*;
 use std::sync::Arc;
 use turso::IoBackend;
-use turso_core::{ConnectOpts, Database, OpenFlags};
+use turso_core::sync::RwLock;
+use turso_core::{
+    ConnectOpts, Database, InternalVirtualTable, InternalVirtualTableCursor, OpenFlags,
+    SessionRole, Value,
+};
 use turso_sdk_kit::rsapi::{TursoDatabase, TursoDatabaseConfig, TursoStatusCode};
 use turso_sqlite::SqliteDialect;
 
@@ -34,7 +38,9 @@ fn test_database_rename_registry_stale() {
     )
     .unwrap();
 
-    let conn_a = db_a.connect(ConnectOpts::new()).unwrap();
+    let conn_a = db_a
+        .connect(ConnectOpts::new())
+        .unwrap();
     conn_a.execute("CREATE TABLE t(x INTEGER)").unwrap();
     conn_a.execute("INSERT INTO t VALUES (42)").unwrap();
 
@@ -67,14 +73,22 @@ fn test_database_rename_registry_stale() {
     .unwrap();
 
     // 5. The new A.db should be empty — querying table 't' should fail.
-    let conn_a2 = db_a2.connect(ConnectOpts::new()).unwrap();
+    let conn_a2 = db_a2
+        .connect(ConnectOpts::new())
+        .unwrap();
     // A new database at A.db has no table `t`. Before the fix,
     // DATABASE_MANAGER returned the stale Database after the rename.
     assert_that!(conn_a2.execute("SELECT x FROM t")).is_err();
 }
 
 fn open_plain_file(path: &std::path::Path) -> turso_core::Result<Arc<Database>> {
-    let io: Arc<dyn turso_core::IO + Send> = Arc::new(turso_core::PlatformIO::new().unwrap());
+    open_plain_file_with_io(Arc::new(turso_core::PlatformIO::new().unwrap()), path)
+}
+
+fn open_plain_file_with_io(
+    io: Arc<dyn turso_core::IO>,
+    path: &std::path::Path,
+) -> turso_core::Result<Arc<Database>> {
     Database::open_file_with_flags(
         io,
         path.to_str().unwrap(),
@@ -99,7 +113,14 @@ fn assert_sqlite_says_not_a_database(path: &std::path::Path) {
 }
 
 fn assert_turso_says_not_a_database(path: &std::path::Path) {
-    match open_plain_file(path) {
+    assert_turso_says_not_a_database_with_io(
+        Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path,
+    );
+}
+
+fn assert_turso_says_not_a_database_with_io(io: Arc<dyn turso_core::IO>, path: &std::path::Path) {
+    match open_plain_file_with_io(io, path) {
         Err(turso_core::LimboError::NotADB) => {}
         Err(other) => panic!("expected NotADB for {}, got {other:?}", path.display()),
         Ok(_) => panic!(
@@ -144,6 +165,28 @@ fn test_open_short_file_reports_not_a_database() {
     std::fs::write(&truncated, bytes).unwrap();
     assert_sqlite_says_not_a_database(&truncated);
     assert_turso_says_not_a_database(&truncated);
+}
+
+/// The same short files must give "file is not a database" when the I/O back
+/// end completes the header read after `pread` returns, as io_uring does.
+/// `QueuedIo` completes each read only when the caller waits for it.
+#[test]
+fn test_open_short_file_reports_not_a_database_when_the_read_completes_later() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+
+    let garbage = tmp_dir.path().join("short-garbage.db");
+    std::fs::write(&garbage, vec![0x42u8; 100]).unwrap();
+
+    let magic_only = tmp_dir.path().join("short-magic.db");
+    std::fs::write(&magic_only, b"SQLite format 3\0").unwrap();
+
+    for path in [&garbage, &magic_only] {
+        assert_sqlite_says_not_a_database(path);
+        let io = Arc::new(crate::queued_io::QueuedIo::new_with_io(Arc::new(
+            turso_core::PlatformIO::new().unwrap(),
+        )));
+        assert_turso_says_not_a_database_with_io(io, path);
+    }
 }
 
 /// Turso has no fts5 module. Opening a file that has an fts5 table must fail:
@@ -265,30 +308,353 @@ fn test_open_file_with_wrong_argument_count_in_schema() {
     }
 }
 
-/// The SQLite dialect has no roles, so a table named like the roles table of
-/// the PostgreSQL frontend is an ordinary table, as it is to sqlite3.
+/// Earlier Turso versions accepted a FOREIGN KEY on a column that the table
+/// does not have. A database with such a table must still open. VACUUM, which
+/// creates the tables of the database again, and ALTER TABLE on the table
+/// must still work.
 #[test]
-fn test_open_file_with_table_named_like_the_roles_table() {
+fn test_file_with_foreign_key_on_unknown_column_opens_vacuums_and_alters() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
-    let path = tmp_dir.path().join("roles.db");
+    let path = tmp_dir.path().join("fk_unknown_column.db");
     let sqlite = rusqlite::Connection::open(&path).unwrap();
     sqlite
         .execute_batch(
-            "CREATE TABLE __turso_internal_roles(x);
-             INSERT INTO __turso_internal_roles VALUES (1);
-             CREATE TABLE t(a);
-             INSERT INTO t VALUES (5);",
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE p(id PRIMARY KEY);
+             CREATE TABLE c(a);
+             INSERT INTO c VALUES (1);
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE c(a, FOREIGN KEY(zz) REFERENCES p(id))'
+              WHERE name = 'c';",
         )
         .unwrap();
     drop(sqlite);
 
-    let db = open_plain_file(&path).unwrap();
-    let conn = db.connect(ConnectOpts::new()).unwrap();
-    conn.force_reparse_schema_without_publish().unwrap();
+    let db = crate::common::TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM c");
+    assert_eq!(rows, vec![(1,)]);
+    conn.execute("VACUUM").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT a FROM c");
+    assert_eq!(rows, vec![(1,)]);
 
-    let mut stmt = conn.prepare("SELECT a FROM t").unwrap();
-    let rows = stmt.run_collect_rows().unwrap();
-    assert_that!(rows).is_equal_to(vec![vec![turso_core::Value::from_i64(5)]]);
+    conn.execute("ALTER TABLE c ADD COLUMN b INTEGER").unwrap();
+    conn.execute("ALTER TABLE c ALTER COLUMN a TO a2 TEXT")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES ('x', 2)").unwrap();
+    let rows: Vec<(String, i64)> = conn.exec_rows("SELECT a2, b FROM c WHERE b IS NOT NULL");
+    assert_eq!(rows, vec![("x".to_string(), 2)]);
+}
+
+/// The type, name and tbl_name of each row of sqlite_schema, read by SQLite.
+fn sqlite_schema_rows(path: &std::path::Path) -> Vec<(String, String, String)> {
+    let sqlite = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = sqlite
+        .prepare("SELECT type, name, tbl_name FROM sqlite_schema ORDER BY rowid")
+        .unwrap();
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn sqlite_integrity_check(path: &std::path::Path) -> String {
+    let sqlite = rusqlite::Connection::open(path).unwrap();
+    sqlite
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// SQLite keeps the case that CREATE gave a name in the name and tbl_name
+/// columns of sqlite_schema. The tbl_name of a trigger is the table name as
+/// CREATE TRIGGER wrote it. Turso must find these rows when it drops or
+/// renames the objects.
+#[test]
+fn test_drop_and_rename_objects_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(a UNIQUE, b);
+               CREATE INDEX "MyIdx" ON mixedcase(b);
+               CREATE VIEW "MyView" AS SELECT a FROM "MixedCase";
+               CREATE TRIGGER "MyTrig" AFTER INSERT ON MIXEDCASE BEGIN SELECT 1; END;
+               CREATE TABLE "Other"(x UNIQUE);
+               CREATE TRIGGER "OtherTrig" AFTER INSERT ON OTHER BEGIN SELECT 1; END;
+               CREATE TABLE "Kept"(y);
+               CREATE TRIGGER "KeptTrig" AFTER INSERT ON "Kept" BEGIN SELECT 1; END;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("DROP INDEX myidx").unwrap();
+        conn.execute("DROP VIEW myview").unwrap();
+        conn.execute("DROP TRIGGER mytrig").unwrap();
+        conn.execute("DROP TABLE OTHER").unwrap();
+        conn.execute(r#"ALTER TABLE mixedcase RENAME TO "NewName""#)
+            .unwrap();
+        conn.execute("ALTER TABLE newname ADD COLUMN c").unwrap();
+        conn.execute("DROP TRIGGER KEPTTRIG").unwrap();
+        conn.execute("DROP TABLE kept").unwrap();
+    }
+
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        sqlite_schema_rows(&path),
+        vec![
+            (s("table"), s("NewName"), s("NewName")),
+            (s("index"), s("sqlite_autoindex_NewName_1"), s("NewName")),
+        ]
+    );
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    let columns: i64 = sqlite
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('NewName')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 3);
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote names in lowercase in the name and tbl_name
+/// columns of sqlite_schema, while the SQL text keeps the case that CREATE
+/// gave the name. Turso must find these rows by the names they have.
+#[test]
+fn test_drop_objects_of_file_with_lowercase_schema_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_names.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(a UNIQUE, b);
+               CREATE INDEX "MyIdx" ON "MixedCase"(b);
+               CREATE VIEW "MyView" AS SELECT a FROM "MixedCase";
+               CREATE TRIGGER "MyTrig" AFTER INSERT ON "MixedCase" BEGIN SELECT 1; END;
+               CREATE TABLE "Other"(x);
+               CREATE TRIGGER "OtherTrig" AFTER INSERT ON "Other" BEGIN SELECT 1; END;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("CREATE INDEX NewIdx ON MIXEDCASE(a)").unwrap();
+        conn.execute("DROP INDEX MYIDX").unwrap();
+        conn.execute("DROP VIEW MyView").unwrap();
+        conn.execute("DROP TRIGGER MyTrig").unwrap();
+    }
+
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        sqlite_schema_rows(&path),
+        vec![
+            (s("table"), s("mixedcase"), s("mixedcase")),
+            (
+                s("index"),
+                s("sqlite_autoindex_mixedcase_1"),
+                s("mixedcase")
+            ),
+            (s("table"), s("other"), s("other")),
+            (s("trigger"), s("othertrig"), s("other")),
+            (s("index"), s("NewIdx"), s("MixedCase")),
+        ]
+    );
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("DROP TABLE MixedCase").unwrap();
+        conn.execute("DROP TABLE Other").unwrap();
+    }
+    assert_eq!(sqlite_schema_rows(&path), vec![]);
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// The text rows of `query`, read by SQLite, with the columns joined by `|`.
+fn sqlite_rows(path: &std::path::Path, query: &str) -> Vec<String> {
+    let sqlite = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = sqlite.prepare(query).unwrap();
+    let columns = stmt.column_count();
+    stmt.query_map([], |row| {
+        let mut values = Vec::new();
+        for column in 0..columns {
+            let value: rusqlite::types::Value = row.get(column)?;
+            values.push(match value {
+                rusqlite::types::Value::Text(text) => text,
+                rusqlite::types::Value::Integer(integer) => integer.to_string(),
+                other => format!("{other:?}"),
+            });
+        }
+        Ok(values.join("|"))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// SQLite keeps the case that CREATE gave a table name in sqlite_sequence.
+/// Turso must find these rows and write the names in the same case, so that
+/// SQLite finds the rows that Turso wrote.
+#[test]
+fn test_sequence_rows_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case_sequence.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY AUTOINCREMENT, y);
+               INSERT INTO mixedcase(y) VALUES (1), (2), (3);
+               DELETE FROM mixedcase WHERE x = 3;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (4)").unwrap();
+        conn.execute(r#"ALTER TABLE mixedcase RENAME TO "NewName""#)
+            .unwrap();
+        conn.execute("INSERT INTO newname(y) VALUES (5)").unwrap();
+        conn.execute(r#"CREATE TABLE "Other"(x INTEGER PRIMARY KEY AUTOINCREMENT, y)"#)
+            .unwrap();
+        conn.execute("INSERT INTO other(y) VALUES (1), (2)")
+            .unwrap();
+        conn.execute("DELETE FROM other").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT x FROM newname ORDER BY x"),
+        vec!["1", "2", "4", "5"]
+    );
+    assert_eq!(
+        sqlite_rows(&path, "SELECT name, seq FROM sqlite_sequence ORDER BY name"),
+        vec!["NewName|5", "Other|2"]
+    );
+
+    // SQLite finds the sqlite_sequence row that Turso wrote.
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch("INSERT INTO other(y) VALUES (3)")
+        .unwrap();
+    drop(sqlite);
+    assert_eq!(sqlite_rows(&path, "SELECT x FROM other"), vec!["3"]);
+    assert_eq!(
+        sqlite_rows(&path, "SELECT name, seq FROM sqlite_sequence ORDER BY name"),
+        vec!["NewName|5", "Other|3"]
+    );
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote lowercase names in sqlite_sequence, as in
+/// sqlite_schema. Turso must find these rows and must not add a row for the
+/// same table in another case.
+#[test]
+fn test_sequence_rows_of_file_with_lowercase_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_sequence.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY AUTOINCREMENT, y);
+               INSERT INTO "MixedCase"(y) VALUES (1), (2), (3);
+               DELETE FROM "MixedCase" WHERE x = 3;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);
+               UPDATE sqlite_sequence SET name = lower(name);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (4)").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT x FROM mixedcase ORDER BY x"),
+        vec!["1", "2", "4"]
+    );
+    assert_eq!(
+        sqlite_rows(&path, "SELECT name, seq FROM sqlite_sequence"),
+        vec!["mixedcase|4"]
+    );
+}
+
+/// SQLite keeps the case that CREATE gave the names of tables and indexes in
+/// sqlite_stat1. ANALYZE in Turso must replace these rows and write the names
+/// in the same case.
+#[test]
+fn test_stat_rows_of_sqlite_file_with_mixed_case_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("mixed_case_stat.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY, y);
+               CREATE INDEX "MyIdx" ON mixedcase(y);
+               INSERT INTO mixedcase(y) VALUES (1), (2);
+               ANALYZE;"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (3)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT tbl, idx, stat FROM sqlite_stat1"),
+        vec!["MixedCase|MyIdx|3 1"]
+    );
+    assert_eq!(sqlite_integrity_check(&path), "ok");
+}
+
+/// Older Turso versions wrote lowercase names in sqlite_stat1, as in
+/// sqlite_schema. ANALYZE replaces these rows and writes the names as the
+/// CREATE statements wrote them.
+#[test]
+fn test_stat_rows_of_file_with_lowercase_names() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("lowercase_stat.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            r#"CREATE TABLE "MixedCase"(x INTEGER PRIMARY KEY, y);
+               CREATE INDEX "MyIdx" ON "MixedCase"(y);
+               INSERT INTO "MixedCase"(y) VALUES (1), (2);
+               ANALYZE;
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET name = lower(name), tbl_name = lower(tbl_name);
+               UPDATE sqlite_stat1 SET tbl = lower(tbl), idx = lower(idx);"#,
+        )
+        .unwrap();
+    drop(sqlite);
+
+    {
+        let db = crate::common::TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("INSERT INTO mixedcase(y) VALUES (3)").unwrap();
+        conn.execute("ANALYZE").unwrap();
+    }
+
+    assert_eq!(
+        sqlite_rows(&path, "SELECT tbl, idx, stat FROM sqlite_stat1"),
+        vec!["MixedCase|MyIdx|3 1"]
+    );
 }
 
 /// Regression test: TursoConnection.close() must finalize outstanding statements
@@ -376,7 +742,9 @@ fn test_sdk_close_finalizes_leaked_statements() {
     .unwrap();
 
     // 7. The new A.db should be empty — table 't' should NOT exist.
-    let conn_a2 = db_a2.connect(ConnectOpts::new()).unwrap();
+    let conn_a2 = db_a2
+        .connect(ConnectOpts::new())
+        .unwrap();
     let result = conn_a2.execute("SELECT x FROM t");
     assert!(
         result.is_err(),
@@ -405,7 +773,9 @@ fn test_database_open_with_options() {
             .flags(OpenFlags::Create),
     )
     .unwrap();
-    let conn = db.connect(ConnectOpts::new()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new())
+        .unwrap();
     conn.execute("CREATE TABLE t(x INTEGER)").unwrap();
     conn.execute("INSERT INTO t VALUES (1)").unwrap();
 
@@ -566,7 +936,32 @@ fn test_errors_on_zero_divisor_dialect() {
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }
-        fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_parser::ast::Cmd>, usize)> {
+
+        fn parse_internal(
+            &self,
+            sql: &str,
+        ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
+            turso_sqlite::SqliteDialect.parse_internal(sql)
+        }
+
+        fn parse_internal_column_definition(
+            &self,
+            sql: &str,
+        ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
+            turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+        }
+
+        fn parameter_marker_ranges(
+            &self,
+            sql: &str,
+        ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
+            turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
+        }
+
+        fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
+            Arc::new(SqliteDialect)
+        }
+        fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)
         }
         fn parse_table_sql(
@@ -576,7 +971,7 @@ fn test_errors_on_zero_divisor_dialect() {
         ) -> turso_core::Result<turso_core::schema::BTreeTable> {
             SqliteDialect.parse_table_sql(sql, root_page)
         }
-        fn parse_table_sql_ast(&self, sql: &str) -> turso_core::Result<turso_parser::ast::Stmt> {
+        fn parse_table_sql_ast(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
             SqliteDialect.parse_table_sql_ast(sql)
         }
         fn table_sql_for_replay(&self, sql: &str) -> turso_core::Result<String> {
@@ -585,17 +980,10 @@ fn test_errors_on_zero_divisor_dialect() {
         fn format_table_sql(
             &self,
             input: &str,
-            tbl_name: &turso_parser::ast::QualifiedName,
-            body: &turso_parser::ast::CreateTableBody,
+            tbl_name: &turso_core::ast::QualifiedName,
+            body: &turso_core::ast::CreateTableBody,
         ) -> turso_core::Result<String> {
             SqliteDialect.format_table_sql(input, tbl_name, body)
-        }
-        fn register_catalog(
-            &self,
-            schema: &mut turso_core::schema::Schema,
-            enable_custom_types: bool,
-        ) -> turso_core::Result<()> {
-            SqliteDialect.register_catalog(schema, enable_custom_types)
         }
         fn resolve_function(
             &self,
@@ -667,4 +1055,165 @@ fn test_a_sqlite_table_named_like_the_namespaces_table_is_an_ordinary_table() {
         limbo_exec_rows(&conn, "SELECT a FROM t"),
         vec![vec![rusqlite::types::Value::Integer(5)]]
     );
+}
+
+#[test]
+fn registered_internal_vtab_is_visible_to_connections() {
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        ":memory:",
+        OpenFlags::Create,
+        turso_core::DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let name = db
+        .register_internal_vtab(StaticTable {
+            name: "external_metadata",
+        })
+        .unwrap();
+    assert_eq!(name, "external_metadata");
+
+    let conn = db
+        .connect(ConnectOpts::new())
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM external_metadata")
+        .unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    let mapped: Vec<(String, i64)> = rows
+        .into_iter()
+        .map(|cols| {
+            let key = match &cols[0] {
+                Value::Text(t) => t.as_str().to_string(),
+                other => panic!("unexpected key type {other:?}"),
+            };
+            let value = match &cols[1] {
+                Value::Numeric(turso_core::Numeric::Integer(i)) => *i,
+                other => panic!("unexpected value type {other:?}"),
+            };
+            (key, value)
+        })
+        .collect();
+    assert_eq!(
+        mapped,
+        vec![("alpha".to_string(), 1), ("beta".to_string(), 2)]
+    );
+}
+
+#[test]
+fn registered_internal_vtab_lookup_folds_ascii_only() {
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        ":memory:",
+        OpenFlags::Create,
+        turso_core::DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let name = db
+        .register_internal_vtab(StaticTable {
+            name: "External_ΔΥΣ",
+        })
+        .unwrap();
+    assert_eq!(name, "External_ΔΥΣ");
+
+    let conn = db
+        .connect(ConnectOpts::new())
+        .unwrap();
+    let mut stmt = conn.prepare("SELECT key, value FROM external_ΔΥΣ").unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 2);
+
+    assert!(conn.prepare("SELECT key, value FROM external_δυσ").is_err());
+}
+
+/// Minimal `InternalVirtualTable` that exposes a fixed two-row table. Used
+/// to verify that callers can register an arbitrary catalog table at
+/// database open time and query it like any other table.
+#[derive(Debug)]
+struct StaticTable {
+    name: &'static str,
+}
+
+impl InternalVirtualTable for StaticTable {
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+    fn columns(&self) -> Vec<turso_core::ast::ColumnDefinition> {
+        vec![
+            turso_core::vtab::column_definition("key", "TEXT"),
+            turso_core::vtab::column_definition("value", "INTEGER"),
+        ]
+    }
+    fn superuser_only(&self) -> bool {
+        false
+    }
+    fn open(
+        &self,
+        _conn: Arc<turso_core::Connection>,
+    ) -> turso_core::Result<Arc<RwLock<dyn InternalVirtualTableCursor>>> {
+        Ok(Arc::new(RwLock::new(StaticCursor {
+            rows: vec![("alpha".to_string(), 1), ("beta".to_string(), 2)],
+            position: -1,
+        })))
+    }
+    fn best_index(
+        &self,
+        constraints: &[turso_ext::ConstraintInfo],
+        _order_by: &[turso_ext::OrderByInfo],
+    ) -> Result<turso_ext::IndexInfo, turso_ext::ResultCode> {
+        Ok(turso_ext::IndexInfo {
+            idx_num: 0,
+            idx_str: None,
+            order_by_consumed: false,
+            estimated_cost: 1.0,
+            estimated_rows: 2,
+            constraint_usages: constraints
+                .iter()
+                .map(|_| turso_ext::ConstraintUsage {
+                    argv_index: None,
+                    omit: false,
+                })
+                .collect(),
+        })
+    }
+}
+
+struct StaticCursor {
+    rows: Vec<(String, i64)>,
+    position: i64,
+}
+
+impl InternalVirtualTableCursor for StaticCursor {
+    fn next(&mut self) -> turso_core::Result<bool> {
+        self.position += 1;
+        Ok((self.position as usize) < self.rows.len())
+    }
+    fn rowid(&self) -> i64 {
+        self.position
+    }
+    fn column(&self, column: usize) -> turso_core::Result<Value> {
+        let (key, value) = &self.rows[self.position as usize];
+        match column {
+            0 => Ok(Value::build_text(key.clone())),
+            1 => Ok(Value::from_i64(*value)),
+            _ => Err(turso_core::LimboError::InternalError(format!(
+                "column index {column} out of range"
+            ))),
+        }
+    }
+    fn filter(
+        &mut self,
+        _args: &[Value],
+        _idx_str: Option<String>,
+        _idx_num: i32,
+    ) -> turso_core::Result<bool> {
+        self.position = -1;
+        self.next()
+    }
 }

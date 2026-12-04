@@ -1,4 +1,5 @@
 use super::*;
+use crate::schema::ident::Ident;
 
 /// Emit the start of the two-level loop for an `IN` search.
 ///
@@ -107,8 +108,9 @@ pub(super) fn emit_in_seek_key(
             table_references,
             index,
             seek_reg,
-            1,
+            [None],
             0,
+            None,
             resolver,
         )?;
     }
@@ -146,9 +148,9 @@ pub(super) fn open_in_seek_source_cursor(
             let collation = index
                 .as_ref()
                 .and_then(|idx| idx.columns.first())
-                .map_or(CollationSeq::BINARY, |c| c.collation);
+                .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
-                name: String::new(),
+                name: Ident::new(String::new()),
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {
@@ -177,6 +179,9 @@ pub(super) fn open_in_seek_source_cursor(
             let val_reg = program.alloc_register();
             let record_reg = program.alloc_register();
             let affinity_str = affinity.aff_mask().to_string();
+            // Each value takes at least three instructions: the value, MakeRecord
+            // and IdxInsert.
+            program.reserve_insns(values.len() * 3);
             for value in values.iter() {
                 translate_expr_no_constant_opt(
                     program,
@@ -187,20 +192,14 @@ pub(super) fn open_in_seek_source_cursor(
                     NoConstantOptReason::InListEphemeral,
                 )?;
                 if let Some(index) = index {
-                    // ENCODE gets the value the scan compares: `1.0` with
-                    // INTEGER affinity is `1`, which boolean accepts.
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: val_reg,
-                        count: std::num::NonZeroUsize::MIN,
-                        affinities: affinity_str.clone(),
-                    });
                     encode_seek_keys_for_custom_types(
                         program,
                         table_references,
                         index,
                         val_reg,
-                        1,
+                        [Some(value)],
                         0,
+                        Some(&affinity_str),
                         resolver,
                     )?;
                 }

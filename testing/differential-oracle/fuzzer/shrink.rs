@@ -19,15 +19,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use turso_core::{ConnectOpts, Database};
-use turso_parser::ast::{
+use turso_core::ast::{
     Cmd, Expr, InsertBody, Literal, OneSelect, ResultColumn, Select, SelectTable, Stmt,
 };
+use turso_core::{ConnectOpts, Database};
 use turso_parser::parser::Parser;
 use turso_sqlite::SqliteDialect;
 
 use crate::memory::MemorySimIO;
-use crate::oracle::{DifferentialOracle, QueryResult, QueryValue};
+use crate::oracle::{DifferentialOracle, QueryResult, QueryValue, chosen_value_columns};
+use query_result_oracle::diff_result_sets_with_chosen_values;
 
 /// Upper bound on candidate executions per shrink, so a pathological
 /// statement cannot stall a fuzzing loop.
@@ -149,7 +150,21 @@ impl EnginePair {
             (QueryResult::Error(te), _) => Some(Divergence::TursoErr(error_prefix(te))),
             (_, QueryResult::Error(se)) => Some(Divergence::SqliteErr(error_prefix(se))),
             _ => {
-                if query_results_differ(&t, &s) || self.states_differ() {
+                // Compare as the differential oracle does, so that shrinking
+                // does not end at a statement whose engines only keep
+                // different members of a class of equal values.
+                let results_differ = match (&t, &s) {
+                    (QueryResult::Rows(turso_rows), QueryResult::Rows(sqlite_rows)) => {
+                        !diff_result_sets_with_chosen_values(
+                            turso_rows,
+                            sqlite_rows,
+                            &chosen_value_columns(&self.sqlite, sql),
+                        )
+                        .is_empty()
+                    }
+                    _ => query_results_differ(&t, &s),
+                };
+                if results_differ || self.states_differ() {
                     Some(Divergence::ResultMismatch)
                 } else {
                     None
@@ -400,7 +415,7 @@ enum ClauseDrop {
 enum Site<'a> {
     Core(&'a mut OneSelect),
     Outer(&'a mut Select),
-    Update(&'a mut turso_parser::ast::Update),
+    Update(&'a mut turso_core::ast::Update),
     Delete {
         where_clause: &'a mut Option<Box<Expr>>,
         returning: &'a mut Vec<ResultColumn>,
@@ -633,7 +648,7 @@ fn walk_exprs(stmt: &mut Stmt, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
 }
 
 fn walk_limit(
-    limit: &mut Option<turso_parser::ast::Limit>,
+    limit: &mut Option<turso_core::ast::Limit>,
     f: &mut dyn FnMut(&mut Expr) -> bool,
 ) -> bool {
     if let Some(limit) = limit {
@@ -733,10 +748,7 @@ fn walk_one_select(one: &mut OneSelect, f: &mut dyn FnMut(&mut Expr) -> bool) ->
     }
 }
 
-fn walk_from(
-    from: &mut turso_parser::ast::FromClause,
-    f: &mut dyn FnMut(&mut Expr) -> bool,
-) -> bool {
+fn walk_from(from: &mut turso_core::ast::FromClause, f: &mut dyn FnMut(&mut Expr) -> bool) -> bool {
     if walk_select_table(&mut from.select, f) {
         return true;
     }
@@ -744,7 +756,7 @@ fn walk_from(
         if walk_select_table(&mut join.table, f) {
             return true;
         }
-        if let Some(turso_parser::ast::JoinConstraint::On(e)) = &mut join.constraint {
+        if let Some(turso_core::ast::JoinConstraint::On(e)) = &mut join.constraint {
             if walk_expr(e, f) {
                 return true;
             }
@@ -876,7 +888,7 @@ fn walk_select_sites(select: &mut Select, f: &mut dyn FnMut(&mut Site<'_>) -> bo
 }
 
 fn walk_from_sites(
-    from: &mut turso_parser::ast::FromClause,
+    from: &mut turso_core::ast::FromClause,
     f: &mut dyn FnMut(&mut Site<'_>) -> bool,
 ) -> bool {
     if let SelectTable::Select { select, .. } = &mut *from.select {

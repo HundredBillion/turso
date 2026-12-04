@@ -4,7 +4,158 @@ mod tests {
     use asserting::prelude::*;
     use std::sync::Arc;
     use tempfile::TempDir;
+    use turso_core::SessionRole;
     use turso_sqlite::SqliteDialect;
+
+    fn enum_database(mvcc: bool, create_type: &str) -> TempDatabase {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute(create_type).unwrap();
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, m mood) STRICT")
+            .unwrap();
+        conn.execute("CREATE INDEX t_m ON t (m)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .unwrap();
+        db
+    }
+
+    fn labels_in_order(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT m FROM t ORDER BY m, id");
+        rows.into_iter().map(|(label,)| label).collect()
+    }
+
+    fn integrity_check(conn: &Arc<turso_core::Connection>) -> Vec<String> {
+        let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        rows.into_iter().map(|(line,)| line).collect()
+    }
+
+    #[test]
+    fn a_text_that_is_not_a_label_fails_with_the_type_and_the_label() {
+        let db = enum_database(false, "CREATE TYPE mood AS ENUM ('a', 'b', 'c')");
+        let conn = db.connect_limbo();
+        let error = conn.execute("INSERT INTO t VALUES (4, 'd')").unwrap_err();
+        let turso_core::LimboError::InvalidEnumLabel(invalid) = error else {
+            panic!("expected an invalid enum label, got {error:?}");
+        };
+        assert_eq!(
+            (invalid.type_name.as_str(), invalid.label.as_str()),
+            ("mood", "d")
+        );
+    }
+
+    #[test]
+    fn two_databases_with_one_enum_identity_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let forward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 7",
+            );
+            let backward = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('c' = 3, 'b' = 2, 'a' = 1) IDENTITY 7",
+            );
+            let (forward, backward) = (forward.connect_limbo(), backward.connect_limbo());
+            assert_eq!(labels_in_order(&forward), ["a", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(labels_in_order(&backward), ["c", "b", "a"], "mvcc={mvcc}");
+            let above_a: Vec<(i64,)> =
+                forward.exec_rows("SELECT id FROM t WHERE m > 'a' ORDER BY id");
+            assert_eq!(above_a, [(2,), (3,)], "mvcc={mvcc}");
+            let above_c: Vec<(i64,)> =
+                backward.exec_rows("SELECT id FROM t WHERE m > 'c' ORDER BY id");
+            assert_eq!(above_c, [(1,), (2,)], "mvcc={mvcc}");
+            forward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            backward.execute("INSERT INTO t VALUES (4, 'a')").unwrap();
+            assert_eq!(integrity_check(&forward), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&backward), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn two_copies_of_an_enum_that_were_altered_apart_keep_their_own_order() {
+        for mvcc in [false, true] {
+            let one = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 9",
+            );
+            let two = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 9",
+            );
+            let (one, two) = (one.connect_limbo(), two.connect_limbo());
+            one.execute("ALTER TYPE mood ADD VALUE 'x' BEFORE 'a'")
+                .unwrap();
+            one.execute("INSERT INTO t VALUES (4, 'x'), (5, 'x')")
+                .unwrap();
+            two.execute("ALTER TYPE mood ADD VALUE 'y' AFTER 'c'")
+                .unwrap();
+            two.execute("INSERT INTO t VALUES (4, 'y'), (5, 'y')")
+                .unwrap();
+            two.execute("ALTER TYPE mood ADD VALUE 'w' BEFORE 'b'")
+                .unwrap();
+            two.execute("INSERT INTO t VALUES (6, 'w')").unwrap();
+            one.execute("INSERT INTO t VALUES (6, 'c')").unwrap();
+            assert_eq!(
+                labels_in_order(&one),
+                ["x", "x", "a", "b", "c", "c"],
+                "mvcc={mvcc}"
+            );
+            assert_eq!(
+                labels_in_order(&two),
+                ["a", "w", "b", "c", "y", "y"],
+                "mvcc={mvcc}"
+            );
+            let below_a: Vec<(i64,)> = one.exec_rows("SELECT id FROM t WHERE m < 'a' ORDER BY id");
+            assert_eq!(below_a, [(4,), (5,)], "mvcc={mvcc}");
+            one.execute("DELETE FROM t WHERE id = 4").unwrap();
+            two.execute("DELETE FROM t WHERE id = 4").unwrap();
+            assert_eq!(integrity_check(&one), ["ok"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&two), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn a_label_added_after_a_rolled_back_one_is_found_through_an_index() {
+        for mvcc in [false, true] {
+            let db = enum_database(
+                mvcc,
+                "CREATE TYPE mood AS ENUM ('a' = 1, 'b' = 2, 'c' = 3) IDENTITY 11",
+            );
+            let conn = db.connect_limbo();
+            conn.execute("BEGIN").unwrap();
+            conn.execute("ALTER TYPE mood ADD VALUE 'x' BEFORE 'b'")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (7, 'x')").unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            conn.execute("ALTER TYPE mood ADD VALUE 'y' BEFORE 'b'")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (7, 'y')").unwrap();
+            let through_the_index: Vec<(i64, String)> =
+                conn.exec_rows("SELECT id, m FROM t INDEXED BY t_m WHERE m = 'y'");
+            assert_eq!(through_the_index, [(7, "y".to_string())], "mvcc={mvcc}");
+            let in_order: Vec<(String,)> =
+                conn.exec_rows("SELECT m FROM t INDEXED BY t_m ORDER BY m, id");
+            let in_order: Vec<String> = in_order.into_iter().map(|(label,)| label).collect();
+            assert_eq!(in_order, ["a", "y", "b", "c"], "mvcc={mvcc}");
+            assert_eq!(integrity_check(&conn), ["ok"], "mvcc={mvcc}");
+        }
+    }
+
+    #[test]
+    fn builtin_types_read_as_the_kind_their_decode_gives() {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .build();
+        let conn = db.connect_limbo();
+        let types = conn.type_read_kinds();
+        assert!(types.iter().any(|(name, ..)| name == "numeric"));
+        for (name, is_builtin, declared, decoded) in types {
+            assert!(is_builtin, "type {name} is not built-in");
+            assert_eq!(declared, decoded, "built-in type {name}");
+        }
+    }
 
     #[test]
     fn test_uuid_invalid_update_and_upsert_preserve_rows() {
@@ -91,6 +242,207 @@ mod tests {
         }
     }
 
+    /// The range and format errors of the built-in types are the errors that
+    /// RAISE(ABORT) raises: a plain error, and a trigger constraint error
+    /// when the statement runs inside a trigger.
+    #[test]
+    fn test_builtin_type_errors_keep_their_result_codes() {
+        let opts = turso_core::DatabaseOpts::new().with_custom_types(true);
+        let db = TempDatabase::builder().with_opts(opts).build();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t(v varchar(3), s smallint, u uuid) STRICT")
+            .unwrap();
+        conn.execute("CREATE TABLE src(x)").unwrap();
+        conn.execute(
+            "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO t(v) VALUES (new.x); END",
+        )
+        .unwrap();
+
+        const SQLITE_ERROR: i32 = 1;
+        const SQLITE_CONSTRAINT: i32 = 19;
+        const SQLITE_CONSTRAINT_TRIGGER: i32 = 1811;
+        for (sql, message, extended_code) in [
+            (
+                "INSERT INTO t(v) VALUES ('abcd')",
+                "value too long for varchar",
+                SQLITE_ERROR,
+            ),
+            (
+                "INSERT INTO t(s) VALUES (40000)",
+                "integer out of range for smallint",
+                SQLITE_ERROR,
+            ),
+            (
+                "INSERT INTO t(u) VALUES ('nope')",
+                "invalid UUID value",
+                SQLITE_ERROR,
+            ),
+            (
+                "INSERT INTO src VALUES ('abcd')",
+                "value too long for varchar",
+                SQLITE_CONSTRAINT_TRIGGER,
+            ),
+        ] {
+            let error = conn.execute(sql).unwrap_err();
+            assert!(error.to_string().contains(message), "{sql}: {error}");
+            assert_eq!(error.sqlite_result_code(), SQLITE_CONSTRAINT, "{sql}");
+            assert_eq!(error.sqlite_extended_result_code(), extended_code, "{sql}");
+        }
+        conn.close().unwrap();
+    }
+
+    /// A database with the numerics 1.5 and 2.5 in the stored form of
+    /// version 1, in the column `n` of `t`. SQLite writes the blobs, because
+    /// the numeric type does not take a blob.
+    fn database_with_version_1_numerics(n_constraint: &str) -> (TempDatabase, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("version1.db");
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite.pragma_update(None, "journal_mode", "wal").unwrap();
+        sqlite
+            .execute_batch(&format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, n BLOB {n_constraint}) STRICT;
+                 INSERT INTO t VALUES (1, x'01000100000000000000010000000F000000');
+                 INSERT INTO t VALUES (2, x'010001000000000000000100000019000000');
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = replace(sql, 'n BLOB', 'n numeric(10,2)');"
+            ))
+            .unwrap();
+        drop(sqlite);
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        (db, dir)
+    }
+
+    #[test]
+    fn numerics_stored_in_version_1_fail_and_are_not_ordered_as_blobs() {
+        const SQLITE_CORRUPT: i32 = 11;
+        let statements = |indexed: bool| {
+            let mut statements = vec![
+                "SELECT n FROM t",
+                "SELECT id FROM t WHERE n = '1.5'",
+                "SELECT id FROM t WHERE n > 1",
+                "SELECT count(*) FROM t GROUP BY n",
+                "SELECT DISTINCT n FROM t",
+                "SELECT max(n) FROM t",
+                "SELECT a.id FROM t a JOIN t b ON a.n = b.n",
+                "CREATE INDEX t_n_id ON t(n, id)",
+            ];
+            if indexed {
+                statements.extend([
+                    "INSERT INTO t VALUES (3, '1.5')",
+                    "INSERT INTO t VALUES (3, '7')",
+                    "UPDATE t SET n = 9 WHERE id = 1",
+                    "DELETE FROM t WHERE id = 1",
+                    "PRAGMA integrity_check",
+                ]);
+            } else {
+                statements.extend([
+                    "SELECT id FROM t ORDER BY n",
+                    "SELECT id FROM t ORDER BY n DESC LIMIT 1",
+                ]);
+            }
+            statements
+        };
+        for (n_constraint, indexed) in [("", false), ("UNIQUE", true)] {
+            let (db, _dir) = database_with_version_1_numerics(n_constraint);
+            let conn = db.connect_limbo();
+            for sql in statements(indexed) {
+                let error = conn.execute(sql).expect_err(sql);
+                assert_eq!(
+                    error.to_string(),
+                    "Corrupt database: unsupported numeric blob version: 1",
+                    "{n_constraint}: {sql}"
+                );
+                assert_eq!(error.sqlite_result_code(), SQLITE_CORRUPT, "{sql}");
+            }
+            let ids: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t ORDER BY id");
+            assert_eq!(ids, vec![(1,), (2,)], "{n_constraint}");
+        }
+    }
+
+    #[test]
+    fn numeric_errors_follow_the_conflict_clause_as_other_type_errors_do() {
+        const SQLITE_CONSTRAINT: i32 = 19;
+        let outcomes = |ty: &str, good: &str, bad: &str| {
+            let db = TempDatabase::builder()
+                .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+                .build();
+            let conn = db.connect_limbo();
+            let count = |table: &str| -> i64 {
+                let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT count(*) FROM {table}"));
+                rows[0].0
+            };
+            let fails = |sql: &str| {
+                let error = conn.execute(sql).unwrap_err();
+                assert_eq!(error.sqlite_result_code(), SQLITE_CONSTRAINT, "{ty}: {sql}");
+            };
+            conn.execute(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v {ty}) STRICT"
+            ))
+            .unwrap();
+            conn.execute(format!(
+                "CREATE TABLE log(id INTEGER PRIMARY KEY, v {ty}) STRICT"
+            ))
+            .unwrap();
+            conn.execute("CREATE TABLE src(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            conn.execute(format!(
+                "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO log VALUES \
+                 (NEW.id, CASE WHEN NEW.id = 2 THEN {bad} ELSE {good} END); END"
+            ))
+            .unwrap();
+            let mut counts = Vec::new();
+            fails(&format!("INSERT INTO t VALUES (1, {good}), (2, {bad})"));
+            counts.push(count("t"));
+            fails(&format!(
+                "INSERT OR FAIL INTO t VALUES (1, {good}), (2, {bad})"
+            ));
+            counts.push(count("t"));
+            fails(&format!(
+                "INSERT OR IGNORE INTO t VALUES (4, {good}), (5, {bad})"
+            ));
+            counts.push(count("t"));
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES (10, {good})"))
+                .unwrap();
+            fails(&format!(
+                "INSERT OR ROLLBACK INTO t VALUES (11, {good}), (12, {bad})"
+            ));
+            assert!(
+                conn.get_auto_commit(),
+                "{ty}: OR ROLLBACK ends the transaction"
+            );
+            counts.push(count("t"));
+            conn.execute("BEGIN").unwrap();
+            conn.execute(format!("INSERT INTO t VALUES (20, {good})"))
+                .unwrap();
+            fails(&format!(
+                "INSERT OR FAIL INTO t VALUES (21, {good}), (22, {bad})"
+            ));
+            fails(&format!("INSERT INTO t VALUES (23, {good}), (24, {bad})"));
+            conn.execute("COMMIT").unwrap();
+            counts.push(count("t"));
+            fails("INSERT INTO src VALUES (1), (2), (3)");
+            counts.extend([count("src"), count("log")]);
+            conn.execute("INSERT OR IGNORE INTO src VALUES (1), (2), (3)")
+                .unwrap();
+            counts.extend([count("src"), count("log")]);
+            fails(&format!("UPDATE OR FAIL t SET v = {bad}"));
+            let kept: Vec<(i64,)> =
+                conn.exec_rows(&format!("SELECT count(*) FROM t WHERE v = {good}"));
+            counts.push(kept[0].0);
+            counts
+        };
+        let expected = vec![0, 1, 1, 1, 3, 0, 0, 3, 2, 3];
+        assert_eq!(outcomes("inet", "'1.2.3.4'", "'abc'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'abc'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'99999'"), expected);
+        assert_eq!(outcomes("numeric(5,2)", "'1.5'", "'Infinity'"), expected);
+    }
+
     /// Custom types must be loaded from __turso_internal_types when reopening
     /// a database. Without this, SELECT returns raw encoded values and PRAGMA
     /// list_types omits user-defined types.
@@ -139,6 +491,120 @@ mod tests {
 
             conn.close().unwrap();
         }
+    }
+
+    /// The types table declares `name TEXT PRIMARY KEY`, so SQLite expects
+    /// its automatic index in `sqlite_schema` with one entry per type, after
+    /// each CREATE and DROP of a type or domain.
+    #[test]
+    fn test_types_table_has_its_primary_key_index() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_index.db");
+        {
+            let db = TempDatabase::new_with_existent_with_opts(
+                &path,
+                turso_core::DatabaseOpts::new().with_custom_types(true),
+            );
+            let conn = db.connect_limbo();
+            for sql in [
+                "CREATE DOMAIN pos AS integer CHECK (value > 0)",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+                "CREATE DOMAIN short AS text",
+                "DROP DOMAIN pos",
+                "DROP TYPE cents",
+                "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
+            ] {
+                conn.execute(sql).unwrap();
+            }
+            conn.close().unwrap();
+        }
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        let index_names: Vec<String> = sqlite
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec!["sqlite_autoindex___turso_internal_types_1"]
+        );
+        let integrity: String = sqlite
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        for (name, count) in [("pos", 0), ("cents", 1), ("short", 1)] {
+            let found: i64 = sqlite
+                .query_row(
+                    "SELECT count(*) FROM __turso_internal_types WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, count, "{name}");
+        }
+    }
+
+    /// The index of the types table keeps names unique even for a row that
+    /// the schema of the connection does not know.
+    #[test]
+    fn test_create_type_fails_when_types_table_has_its_name() {
+        let db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN a AS integer").unwrap();
+        conn.start_nested();
+        let stmt = conn.prepare("UPDATE __turso_internal_types SET name = 'b'");
+        conn.end_nested();
+        stmt.unwrap().run_ignore_rows().unwrap();
+
+        let err = conn.execute("CREATE DOMAIN b AS text").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("UNIQUE constraint failed: __turso_internal_types.name"),
+            "{err}"
+        );
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("b".to_string(),)]);
+        let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+        assert_eq!(integrity, vec![("ok".to_string(),)]);
+    }
+
+    /// A types table that an older version created has no index. Types are
+    /// still created and dropped in it, and the file stays as it was.
+    #[test]
+    fn test_types_table_without_index_from_older_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("types_table_without_index.db");
+        // Write the file with SQLite and not with Turso: SQLite cannot update
+        // the page checksums that Turso writes with the `checksum` feature.
+        // SQLite makes the index of a PRIMARY KEY, so create the table without
+        // it and then change its SQL to what older versions wrote.
+        {
+            let sqlite = rusqlite::Connection::open(&path).unwrap();
+            sqlite
+                .execute_batch(
+                    "CREATE TABLE __turso_internal_types(name TEXT, sql TEXT);
+                     INSERT INTO __turso_internal_types
+                      VALUES ('pos', 'CREATE DOMAIN pos AS integer');
+                     PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                      SET sql = 'CREATE TABLE __turso_internal_types(name TEXT PRIMARY KEY, sql TEXT)'
+                      WHERE name = '__turso_internal_types';",
+                )
+                .unwrap();
+        }
+        let db = TempDatabase::new_with_existent_with_opts(
+            &path,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+        );
+        let conn = db.connect_limbo();
+        conn.execute("CREATE DOMAIN neg AS integer").unwrap();
+        conn.execute("DROP DOMAIN pos").unwrap();
+        let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM __turso_internal_types");
+        assert_eq!(rows, vec![("neg".to_string(),)]);
     }
 
     /// Indexes on custom-type columns must keep their order after reopening:
@@ -1357,20 +1823,39 @@ mod tests {
                 conn.execute(format!("INSERT INTO p{i} SELECT id, c FROM t{i}"))
                     .unwrap();
 
+                // A string literal compared with a value of the type is read as
+                // a value of the type, as INSERT stores it and DECODE reads it
+                // back ('9.5' is 9 for `CAST(value AS integer)`). The plain
+                // table gets the literal as the typed column reads it; a
+                // number literal is compared as written on both sides.
                 let mut conditions = Vec::new();
                 for literal in literals {
+                    let plain_literal = if literal.starts_with('\'') {
+                        let (read_back,): (String,) = conn
+                            .exec_rows(&format!("SELECT quote(CAST({literal} AS k{i}))"))
+                            .remove(0);
+                        read_back
+                    } else {
+                        literal.to_string()
+                    };
                     for op in ["<", "=", ">"] {
-                        conditions.push(format!("c {op} {literal}"));
+                        conditions.push((
+                            format!("c {op} {literal}"),
+                            format!("c {op} {plain_literal}"),
+                        ));
                     }
-                    conditions.push(format!("c IN ({literal}, 100)"));
+                    conditions.push((
+                        format!("c IN ({literal}, 100)"),
+                        format!("c IN ({plain_literal}, 100)"),
+                    ));
                 }
                 let compare_with_plain_table = || {
-                    for condition in &conditions {
+                    for (condition, plain_condition) in &conditions {
                         let got: Vec<(i64,)> = conn.exec_rows(&format!(
                             "SELECT id FROM t{i} WHERE {condition} ORDER BY id"
                         ));
                         let expected: Vec<(i64,)> = conn.exec_rows(&format!(
-                            "SELECT id FROM p{i} WHERE {condition} ORDER BY id"
+                            "SELECT id FROM p{i} WHERE {plain_condition} ORDER BY id"
                         ));
                         assert_eq!(got, expected, "{context}: WHERE {condition}");
                     }
@@ -2917,5 +3402,134 @@ mod tests {
             run(&format!("ALTER TABLE b ALTER COLUMN x TO x2 {ty}[]"));
             all_true("SELECT x2 = ARRAY[y2] FROM b", 1);
         }
+    }
+
+    /// Every query here compares, sorts or hashes only values of a type with
+    /// its own order. No instruction of its program may use a text
+    /// collation: if one does, some code path took the collation from the
+    /// text rules instead of from the value's type, and would compare
+    /// '10.00' before '9.50'.
+    #[test]
+    fn no_text_collation_on_typed_values() {
+        let conn = connection_with_typed_tables();
+        let mut failures = Vec::new();
+        for &(sql, internal_comparisons) in TYPED_VALUE_QUERIES {
+            let stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let with_text_collation: Vec<String> = stmt
+                .comparison_collations()
+                .into_iter()
+                .filter(|(_, collation)| matches!(collation, turso_core::CollationSeq::Text(_)))
+                .map(|(place, _)| place)
+                .collect();
+            if with_text_collation.len() != internal_comparisons {
+                failures.push(format!("{sql}\n    {}", with_text_collation.join("\n    ")));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "comparisons of typed values that use a text collation:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Each query, with the number of its instructions that compare values the
+    /// engine made itself (row counters, sequence numbers) with BINARY.
+    const TYPED_VALUE_QUERIES: &[(&str, usize)] = &[
+        // comparisons
+        ("SELECT n FROM t WHERE n > 1.5", 0),
+        ("SELECT n FROM t WHERE n BETWEEN 1.5 AND 2", 0),
+        ("SELECT n FROM t WHERE a = '{1}'", 0),
+        ("SELECT n FROM t WHERE b < '{x}'", 0),
+        ("SELECT n FROM t WHERE n = (SELECT max(m) FROM u)", 0),
+        ("SELECT n > 1.5, nullif(n, 2), n IS 1.5 FROM t", 0),
+        // IN
+        ("SELECT n FROM t WHERE n IN (1.5, 2)", 0),
+        ("SELECT n FROM t WHERE n NOT IN (1.5, 2)", 0),
+        ("SELECT n FROM t WHERE n IN (SELECT m FROM u)", 0),
+        ("SELECT n FROM t WHERE n IN (SELECT m FROM u UNION SELECT n FROM t)", 0),
+        ("SELECT n FROM t WHERE a IN (SELECT a FROM t)", 0),
+        // CASE
+        ("SELECT CASE n WHEN 1.5 THEN 1 WHEN 2 THEN 2 END FROM t", 0),
+        ("SELECT n FROM t ORDER BY CASE WHEN a IS NULL THEN n ELSE n END", 0),
+        // ORDER BY
+        ("SELECT n FROM t ORDER BY n", 0),
+        ("SELECT n FROM t ORDER BY a DESC, b", 0),
+        ("SELECT n FROM t ORDER BY likely(n), coalesce(n, 1)", 0),
+        ("SELECT n + 1 AS x FROM t ORDER BY x", 0),
+        // GROUP BY
+        ("SELECT n FROM t GROUP BY n", 0),
+        ("SELECT a, b FROM t GROUP BY a, b", 0),
+        ("SELECT n FROM t GROUP BY n HAVING n > 1", 0),
+        // DISTINCT
+        ("SELECT DISTINCT n FROM t", 0),
+        ("SELECT DISTINCT a, b FROM t", 0),
+        ("SELECT count(DISTINCT n) FROM t", 0),
+        // compound
+        ("SELECT n FROM t UNION SELECT m FROM u", 0),
+        ("SELECT n FROM t INTERSECT SELECT m FROM u", 0),
+        ("SELECT n FROM t EXCEPT SELECT m FROM u", 0),
+        // The sorter's last key is the sequence number of the row.
+        ("SELECT n FROM t UNION ALL SELECT m FROM u ORDER BY 1", 1),
+        ("SELECT a FROM t UNION SELECT a FROM t", 0),
+        // window
+        ("SELECT min(n) OVER (PARTITION BY a ORDER BY b) FROM t", 0),
+        ("SELECT max(n) OVER (ORDER BY n RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t", 0),
+        ("SELECT n FROM t ORDER BY lag(n) OVER (ORDER BY a)", 0),
+        // Two comparisons of the frame's row numbers.
+        ("SELECT n FROM t ORDER BY first_value(b) OVER (ORDER BY n)", 2),
+        // min/max
+        ("SELECT min(n), max(a), min(b) FROM t", 0),
+        ("SELECT max(n, 2), min(n, 1.5) FROM t", 0),
+        // join
+        ("SELECT t.n FROM t JOIN u ON t.n = u.m", 0),
+        ("SELECT t.n FROM t LEFT JOIN u ON t.n = u.m", 0),
+        ("SELECT t.n FROM t, u WHERE t.n > u.m", 0),
+        ("SELECT t.n FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.m = t.n)", 0),
+        // A value without a type compared with typed values.
+        ("SELECT n FROM t WHERE 1.5 IN (n, 2)", 0),
+        ("SELECT n FROM t WHERE '{1}' IN (a)", 0),
+        // Registers that stand for columns.
+        (
+            "INSERT INTO w VALUES (1, '{1}', 1.5) ON CONFLICT(k) DO UPDATE \
+             SET a = excluded.a WHERE excluded.a > w.a AND excluded.n > w.n",
+            0,
+        ),
+        ("UPDATE w SET a = '{2}'", 0),
+        ("INSERT INTO w VALUES (2, '{1}', 1.5) RETURNING a > '{0}', n > 1.5", 0),
+        // Array function results.
+        ("SELECT n FROM t WHERE b = ARRAY['9'] OR array_append(a, 1) > a", 0),
+        ("SELECT n FROM t WHERE string_to_array('9', ',') = b", 0),
+        // A compound subquery in FROM.
+        ("SELECT x FROM (SELECT n AS x FROM t UNION ALL SELECT m FROM u) WHERE x > 1.5", 0),
+        ("SELECT DISTINCT x FROM (SELECT 1 AS x UNION ALL SELECT n FROM t)", 0),
+        // Automatic indexes.
+        ("SELECT t.n FROM t, u WHERE t.n = u.m AND u.m > 1", 0),
+    ];
+
+    fn connection_with_typed_tables() -> Arc<turso_core::Connection> {
+        let db = turso_core::Database::open_file_with_flags(
+            Arc::new(turso_core::MemoryIO::new()),
+            ":memory:",
+            turso_core::OpenFlags::Create,
+            turso_core::DatabaseOpts::new().with_custom_types(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(turso_core::ConnectOpts::new())
+            .unwrap();
+        conn.execute("CREATE TABLE t(n numeric(10,2), a integer[], b text[]) STRICT")
+            .unwrap();
+        conn.execute("CREATE TABLE u(m numeric(10,2)) STRICT")
+            .unwrap();
+        conn.execute("CREATE TABLE w(k int PRIMARY KEY, a integer[], n numeric(10,2)) STRICT")
+            .unwrap();
+        conn.execute(
+            "CREATE TRIGGER w_grew AFTER UPDATE ON w WHEN NEW.a > OLD.a AND NEW.n > OLD.n \
+             BEGIN SELECT 1; END",
+        )
+        .unwrap();
+        conn
     }
 }

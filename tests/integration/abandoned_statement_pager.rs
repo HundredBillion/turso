@@ -14,7 +14,9 @@
 
 use std::sync::Arc;
 
-use turso_core::{ConnectOpts, Connection, Database, LimboError, MemoryYieldIO, StepResult, IO};
+use turso_core::{
+    ConnectOpts, Connection, Database, LimboError, MemoryYieldIO, SessionRole, StepResult, IO,
+};
 use turso_sqlite::SqliteDialect;
 
 fn open_conn(io: Arc<MemoryYieldIO>, path: &str) -> Arc<Connection> {
@@ -540,5 +542,85 @@ fn test_reset_during_post_commit_auto_checkpoint() {
             vec!["ok"],
             "target_io={target_io}: reset during commit corrupted the database"
         );
+    }
+}
+
+/// A FAIL error keeps the rows that the statement wrote before the error,
+/// and an autocommit statement then commits them. That commit waits for I/O
+/// like every other commit, so the statement can be dropped there. This
+/// drops a RAISE(FAIL) statement at each I/O boundary, before and after the
+/// I/O completes. The statement did not return its error, so its kept row
+/// is committed or rolled back, and the connection must stay usable. Runs
+/// in WAL and MVCC journal modes.
+#[test]
+fn test_fail_commit_abandoned_at_each_io() {
+    for mvcc in [false, true] {
+        for complete_io in [false, true] {
+            for target_io in 1.. {
+                let context =
+                    format!("mvcc={mvcc}, complete_io={complete_io}, target_io={target_io}");
+                let io = Arc::new(MemoryYieldIO::new());
+                let temp_dir = tempfile::TempDir::new().unwrap();
+                let path = temp_dir.path().join("fail-commit.db");
+                let conn = open_conn(io.clone(), path.to_str().unwrap());
+                if mvcc {
+                    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+                }
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, u)")
+                    .unwrap();
+                conn.execute(
+                    "CREATE TRIGGER stop BEFORE INSERT ON t WHEN NEW.u < 0 BEGIN \
+                     SELECT RAISE(FAIL, 'stop'); END",
+                )
+                .unwrap();
+
+                let mut stmt = conn
+                    .prepare("INSERT INTO t VALUES (1, 1), (2, -1)")
+                    .unwrap();
+                let mut io_count = 0;
+                let abandoned = loop {
+                    match stmt.step() {
+                        Ok(StepResult::IO) => {
+                            io_count += 1;
+                            if io_count == target_io {
+                                if complete_io {
+                                    io.step().unwrap();
+                                }
+                                break true;
+                            }
+                            io.step().unwrap();
+                        }
+                        Ok(StepResult::Yield) => {}
+                        Err(err) => {
+                            assert!(err.to_string().contains("stop"), "{context}: {err}");
+                            break false;
+                        }
+                        Ok(other) => panic!("{context}: unexpected step result {other:?}"),
+                    }
+                };
+                drop(stmt);
+
+                let kept = ids(&conn, "SELECT id FROM t ORDER BY id");
+                if abandoned {
+                    assert!(kept.is_empty() || kept == [1], "{context}: rows {kept:?}");
+                } else {
+                    assert_eq!(kept, [1], "{context}: FAIL keeps the row before the error");
+                }
+                conn.execute("INSERT INTO t VALUES (3, 3)").unwrap();
+                let other = conn
+                    .db
+                    .connect(ConnectOpts::new())
+                    .unwrap();
+                other.execute("INSERT INTO t VALUES (4, 4)").unwrap();
+                assert_eq!(integrity_check(&conn), vec!["ok"], "{context}");
+                if !abandoned {
+                    assert!(
+                        target_io > 1,
+                        "{context}: the FAIL commit waited for no I/O"
+                    );
+                    break;
+                }
+            }
+        }
     }
 }

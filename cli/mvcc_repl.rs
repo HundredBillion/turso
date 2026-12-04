@@ -37,7 +37,9 @@
 use anyhow::Context as _;
 use rustyline::DefaultEditor;
 use std::{collections::HashMap, sync::Arc};
-use turso_core::{ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags, Value};
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenFlags, SessionRole, Value,
+};
 use turso_sqlite::SqliteDialect;
 
 pub fn run(path: &str, passive_checkpoint: bool) -> anyhow::Result<()> {

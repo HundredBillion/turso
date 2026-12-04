@@ -1,25 +1,91 @@
 use super::*;
+use crate::alloc::TursoIteratorExt;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
 use crate::translate::catalog::CatalogContext;
+use crate::translate::expand::{expand_star, CteScope};
 use crate::translate::plan::{
-    is_schema_table, merge_columns, resolve_unqualified_column, unqualified_column_sources,
-    ColumnLookup, OuterQueryReference, ResolvedColumn,
+    is_schema_table, merge_columns, resolve_unqualified_column_except, unqualified_column_sources,
+    ColumnLookup, ColumnUsedMask, OuterQueryReference, ResolvedColumn,
 };
+use crate::AggregateClause;
 
-/// The precedence of binding identifiers to columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BindingBehavior {
-    /// `TryResultColumnsFirst` means that result columns (e.g. SELECT x AS y, ...) take precedence over canonical columns (e.g. SELECT x, y AS z, ...). This is the default behavior.
-    TryResultColumnsFirst,
-    /// `TryCanonicalColumnsFirst` means that canonical columns take precedence over result columns. This is used for e.g. WHERE clauses.
-    TryCanonicalColumnsFirst,
-    /// `ResultColumnsNotAllowed` means that referring to result columns is not allowed. This is used e.g. for DML statements.
-    ResultColumnsNotAllowed,
-    /// `AllowUnboundIdentifiers` means that unbound identifiers are allowed. This is used for INSERT ... ON CONFLICT DO UPDATE SET ... where binding is handled later than this phase.
-    AllowUnboundIdentifiers,
+/// What the names of one clause of a SELECT can name besides the tables of the
+/// SELECT: the aliases of its result columns, the CTEs of the WITH clauses
+/// around it, and through `parent`, the clause of the enclosing query that
+/// contains the SELECT. This is SQLite's NameContext, and `parent` is its
+/// `pNext`.
+///
+/// The `parent` chain lines up with [OuterQueryReference::scope_depth]: the
+/// tables at scope depth 0 belong to the query of `parent`, the tables at depth
+/// 1 to the query of `parent.parent`, and so on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BindScope<'a> {
+    /// Result columns whose aliases the clause can name. Empty when the clause
+    /// cannot name aliases.
+    pub aliases: &'a [ResultSetColumn],
+    /// A bare name is an alias before it is a column, as in ORDER BY.
+    pub aliases_before_columns: bool,
+    /// Joined tables of the query that the clause cannot name.
+    pub hidden_tables: &'a [TableInternalId],
+    /// The clause of the enclosing query that contains this query.
+    pub parent: Option<&'a BindScope<'a>>,
+    /// The CTEs that a FROM clause in this clause can name.
+    pub(crate) ctes: Option<&'a CteScope<'a>>,
+}
+
+impl<'a> BindScope<'a> {
+    /// The scope of the GROUP BY and ORDER BY clauses of a SELECT whose other
+    /// clauses have this scope. SQLite resolves these clauses with no
+    /// enclosing NameContext (resolve.c, resolveSelectStep: "The ORDER BY and
+    /// GROUP BY clauses may not refer to terms in outer queries"), so they and
+    /// their subqueries cannot name the aliases of the enclosing queries.
+    /// PostgreSQL never lets a subquery name them. The columns of the
+    /// enclosing queries are outer query references of the tables, not part
+    /// of this scope, so these clauses can still name them.
+    pub(crate) fn for_group_or_order_by(&self) -> BindScope<'a> {
+        BindScope {
+            parent: None,
+            ..*self
+        }
+    }
+
+    /// The tables that a subquery in this clause can name from outside its own
+    /// FROM clause: the joined tables of `tables`, except the hidden ones, at
+    /// scope depth 0, and the outer tables of `tables` one level deeper.
+    pub(crate) fn flatten(
+        &self,
+        tables: &TableReferences,
+    ) -> Result<crate::alloc::Vec<OuterQueryReference>> {
+        let joined = tables
+            .joined_tables()
+            .iter()
+            .filter(|t| !self.hidden_tables.contains(&t.internal_id))
+            .map(|t| OuterQueryReference {
+                table: t.table.clone(),
+                namespace: t.namespace,
+                identifier: t.identifier.clone(),
+                has_alias: t.has_alias,
+                internal_id: t.internal_id,
+                join_info: t.join_info.clone(),
+                col_used_mask: ColumnUsedMask::default(),
+                rowid_referenced: false,
+                outer_join_may_null_extend: tables.outer_join_may_null_extend(t.internal_id),
+                scope_depth: 0,
+            });
+        let outer = tables
+            .outer_query_refs()
+            .iter()
+            .map(|t| OuterQueryReference {
+                col_used_mask: ColumnUsedMask::default(),
+                rowid_referenced: false,
+                scope_depth: t.scope_depth + 1,
+                ..t.clone()
+            });
+        Ok(joined.chain(outer).try_collect()?)
+    }
 }
 
 /// The result of resolving the `<id>` half of a qualified `<tbl>.<id>`
@@ -115,16 +181,35 @@ enum QualifiedNameMatch {
 }
 
 /// Rewrite ast::Expr in place, binding Column references/rewriting Expr::Id -> Expr::Column
-/// using the provided TableReferences, and replacing anonymous parameters with internal named
-/// ones
-#[turso_macros::trace_stack]
-pub fn bind_and_rewrite_expr<'a>(
+/// using the provided TableReferences and `scope`, and replacing anonymous parameters with
+/// internal named ones. Without tables, any name is an error.
+pub fn bind_and_rewrite_expr(
     top_level_expr: &mut ast::Expr,
-    mut referenced_tables: Option<&'a mut TableReferences>,
-    result_columns: Option<&'a [ResultSetColumn]>,
+    referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    binding_behavior: BindingBehavior,
 ) -> Result<()> {
+    bind_names(top_level_expr, referenced_tables, scope, resolver, false)
+}
+
+/// Runs the checks of [bind_and_rewrite_expr] on an expression whose names are
+/// bound later, when the tables it reads are known: an upsert's DO UPDATE.
+pub fn rewrite_expr_leaving_names_unbound(
+    top_level_expr: &mut ast::Expr,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    bind_names(top_level_expr, None, &BindScope::default(), resolver, true)
+}
+
+#[turso_macros::trace_stack]
+fn bind_names(
+    top_level_expr: &mut ast::Expr,
+    mut referenced_tables: Option<&mut TableReferences>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    leave_names_unbound: bool,
+) -> Result<()> {
+    let excluded = scope.hidden_tables;
     walk_expr_mut(
         top_level_expr,
         &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
@@ -132,29 +217,25 @@ pub fn bind_and_rewrite_expr<'a>(
                 Expr::Id(id) => {
                     crate::stack::trace_stack!("bind_id");
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if binding_behavior == BindingBehavior::AllowUnboundIdentifiers {
+                        if leave_names_unbound {
                             return Ok(WalkControl::Continue);
                         }
                         crate::bail_parse_error!("no such column: {}", id.as_str());
                     };
                     let normalized_id = normalize_ident(id.as_str());
 
-                    if binding_behavior == BindingBehavior::TryResultColumnsFirst {
-                        if let Some(result_columns) = result_columns {
-                            for result_column in result_columns.iter() {
-                                if let Some(alias) = &result_column.alias {
-                                    if alias.eq_ignore_ascii_case(&normalized_id) {
-                                        *expr = result_column.expr.clone();
-                                        return Ok(WalkControl::Continue);
-                                    }
-                                }
-                            }
+                    if scope.aliases_before_columns {
+                        if let Some(result_column) =
+                            find_result_column_by_alias(scope.aliases, &normalized_id)
+                        {
+                            *expr = result_column.expr.clone();
+                            return Ok(WalkControl::Continue);
                         }
                     }
                     let joined_tables = referenced_tables.joined_tables();
                     // First check joined tables
                     if let Some(resolved_column) =
-                        resolve_unqualified_column(joined_tables, id.as_str())?
+                        resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
                     {
                         *expr = resolved_column.expr;
                         // FULL JOIN can make the merged value read several table columns.
@@ -190,7 +271,15 @@ pub fn bind_and_rewrite_expr<'a>(
                         }
                     }
 
-                    // Then check outer query references, if we still didn't find something.
+                    // Like SQLite, this query's own aliases come before the enclosing queries.
+                    if let Some(result_column) =
+                        find_result_column_by_alias(scope.aliases, &normalized_id)
+                    {
+                        *expr = result_column.expr.clone();
+                        return Ok(WalkControl::Continue);
+                    }
+
+                    // Then check the enclosing queries, nearest first.
                     // Normally finding multiple matches for a non-qualified column is an error (column x is ambiguous)
                     // but in the case of subqueries, the inner query takes precedence.
                     // For example:
@@ -201,27 +290,19 @@ pub fn bind_and_rewrite_expr<'a>(
                     //
                     // Ambiguity is only checked within the same scope depth. Once a match
                     // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
-                    if let Some(resolved_column) =
-                        resolve_unqualified_outer_column(referenced_tables, &normalized_id)?
-                    {
+                    let enclosing_aliases =
+                        resolver.catalog.dialect.subquery_sees_enclosing_aliases();
+                    if let Some(resolved_column) = resolve_unqualified_outer_name(
+                        referenced_tables,
+                        scope,
+                        &normalized_id,
+                        enclosing_aliases,
+                    )? {
                         *expr = resolved_column.expr;
                         for (table_id, column_index) in resolved_column.source_columns {
                             referenced_tables.mark_column_used(table_id, column_index);
                         }
                         return Ok(WalkControl::Continue);
-                    }
-
-                    if binding_behavior == BindingBehavior::TryCanonicalColumnsFirst {
-                        if let Some(result_columns) = result_columns {
-                            for result_column in result_columns.iter() {
-                                if let Some(alias) = &result_column.alias {
-                                    if alias.eq_ignore_ascii_case(&normalized_id) {
-                                        *expr = result_column.expr.clone();
-                                        return Ok(WalkControl::Continue);
-                                    }
-                                }
-                            }
-                        }
                     }
 
                     // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
@@ -239,7 +320,7 @@ pub fn bind_and_rewrite_expr<'a>(
                     // not hide a matching column in an outer scope.
                     tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if binding_behavior == BindingBehavior::AllowUnboundIdentifiers {
+                        if leave_names_unbound {
                             return Ok(WalkControl::Continue);
                         }
                         crate::bail_parse_error!(
@@ -257,34 +338,11 @@ pub fn bind_and_rewrite_expr<'a>(
                         None,
                         &normalized_table_name,
                         &normalized_id,
+                        excluded,
                     )?;
 
                     // --- Error reporting. ---
                     if matches!(qualified_match, QualifiedNameMatch::NoTable) {
-                        // No scope contains a table with this identifier. Normally we
-                        // report "no such table", but there is one case where SQLite
-                        // reports "no such column" instead: when the identifier names a
-                        // CTE that was preplanned for subquery FROM visibility and kept
-                        // as a definition-only outer ref. The CTE *name* is valid in
-                        // principle; it's the column access through it that isn't,
-                        // because the CTE hasn't been brought into this scope's FROM.
-                        // The `cte_id`/`cte_select` check restricts this to real CTE
-                        // definition refs so any other future use of `cte_definition_only`
-                        // still falls through to "no such table".
-                        let is_definition_only_cte = referenced_tables
-                            .find_outer_query_ref_by_identifier(&normalized_table_name)
-                            .is_some_and(|outer_ref| {
-                                outer_ref.cte_definition_only
-                                    && (outer_ref.cte_id.is_some()
-                                        || outer_ref.cte_select.is_some())
-                            });
-                        if is_definition_only_cte {
-                            crate::bail_parse_error!(
-                                "no such column: {}.{}",
-                                tbl.as_str(),
-                                id.as_str()
-                            );
-                        }
                         // Dot-notation fallback for struct/union field access (DuckDB-style precedence).
                         //
                         // For `a.b`, resolution order is:
@@ -304,6 +362,7 @@ pub fn bind_and_rewrite_expr<'a>(
                             referenced_tables,
                             &normalized_table_name,
                             resolver,
+                            excluded,
                         )? {
                             *expr = make_field_access_expr(
                                 m.table_id,
@@ -315,7 +374,18 @@ pub fn bind_and_rewrite_expr<'a>(
                             referenced_tables.mark_column_used(m.table_id, m.col_idx);
                             return Ok(WalkControl::Continue);
                         }
-                        crate::bail_parse_error!("no such table: {}", normalized_table_name);
+                        if resolver
+                            .catalog
+                            .dialect
+                            .unknown_qualifier_is_missing_table()
+                        {
+                            crate::bail_parse_error!("no such table: {}", normalized_table_name);
+                        }
+                        crate::bail_parse_error!(
+                            "no such column: {}.{}",
+                            tbl.as_str(),
+                            id.as_str()
+                        );
                     }
                     match qualified_match {
                         QualifiedNameMatch::Found(table_id, column) => {
@@ -346,7 +416,7 @@ pub fn bind_and_rewrite_expr<'a>(
                     let db_name_clone = db_name.clone();
 
                     let Some(referenced_tables) = &mut referenced_tables else {
-                        if binding_behavior == BindingBehavior::AllowUnboundIdentifiers {
+                        if leave_names_unbound {
                             return Ok(WalkControl::Continue);
                         }
                         crate::bail_parse_error!(
@@ -377,6 +447,7 @@ pub fn bind_and_rewrite_expr<'a>(
                             Some(*namespace),
                             &tbl_name_str,
                             &normalized_col_name,
+                            excluded,
                         )? {
                             QualifiedNameMatch::Found(table_id, column) => {
                                 bind_qualified_name(expr, referenced_tables, table_id, column);
@@ -419,7 +490,8 @@ pub fn bind_and_rewrite_expr<'a>(
                                 let is_rowid_alias = col.is_rowid_alias();
                                 let normalized_tbl_name = normalize_ident(&tbl_name_str);
                                 let matching_tbl = referenced_tables
-                                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
+                                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
+                                    .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
 
                                 if let Some((tbl_id, _)) = matching_tbl {
                                     *expr = Expr::Column {
@@ -446,7 +518,8 @@ pub fn bind_and_rewrite_expr<'a>(
                         let normalized_col = normalize_ident(&tbl_name_str);
                         let field_name = normalize_ident(&col_name_str);
                         let matching_tbl = referenced_tables
-                            .find_table_and_internal_id_by_identifier(&normalized_tbl_name);
+                            .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
+                            .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
                         if let Some((tbl_id, tbl)) = matching_tbl {
                             let col_idx = tbl.columns().iter().position(|c| {
                                 c.name
@@ -493,6 +566,7 @@ pub fn bind_and_rewrite_expr<'a>(
                                 &mid_name,
                                 &leaf_field,
                                 resolver,
+                                excluded,
                             )?
                         {
                             *expr = nested_expr;
@@ -520,45 +594,33 @@ pub fn bind_and_rewrite_expr<'a>(
                             if func.needs_star_expansion() {
                                 // Only expand if there are actual tables - otherwise leave as
                                 // FunctionCallStar so translate_expr can generate the error
-                                let joined_tables = referenced_tables.joined_tables();
-                                if !joined_tables.is_empty() {
-                                    // Mark all columns as used so the optimizer doesn't
-                                    // create partial covering indexes that would miss columns
-                                    let joined_tables = referenced_tables.joined_tables_mut();
-                                    for table in joined_tables.iter_mut() {
-                                        for col_idx in 0..table.columns().len() {
-                                            table.mark_column_used(col_idx);
-                                        }
-                                    }
-
-                                    // Build arguments: alternating column_name (as string literal), column_value (as column reference)
+                                if !referenced_tables.joined_tables().is_empty() {
+                                    // Take the same columns as SELECT *, so a USING or
+                                    // NATURAL column appears once and a duplicate table
+                                    // is ambiguous.
+                                    let mut star_columns = Vec::new();
+                                    expand_star(
+                                        referenced_tables,
+                                        &mut star_columns,
+                                        false,
+                                        resolver,
+                                    )?;
                                     let mut args: Vec<Box<ast::Expr>> = Vec::new();
-
-                                    let joined_tables = referenced_tables.joined_tables();
-                                    for table in joined_tables.iter() {
-                                        for (col_idx, col) in table.columns().iter().enumerate() {
-                                            // Skip hidden columns (like rowid in some cases)
-                                            if col.hidden() {
-                                                continue;
-                                            }
-
-                                            // Add column name as a string literal
-                                            let col_name = col.name.clone().unwrap_or_else(|| {
-                                                format!("column{}", col_idx + 1)
-                                            });
-                                            let quoted_col_name = format!("'{col_name}'");
-                                            args.push(Box::new(ast::Expr::Literal(
-                                                ast::Literal::String(quoted_col_name),
-                                            )));
-
-                                            // Add column reference using Expr::Column
-                                            args.push(Box::new(ast::Expr::Column {
-                                                database: None,
-                                                table: table.internal_id,
-                                                column: col_idx,
-                                                is_rowid_alias: col.is_rowid_alias(),
-                                            }));
-                                        }
+                                    for column in star_columns {
+                                        let ast::ResultColumn::Expr(
+                                            column_expr,
+                                            Some(ast::As::As(column_name)),
+                                        ) = column
+                                        else {
+                                            unreachable!("star expansion names every column");
+                                        };
+                                        args.push(Box::new(ast::Expr::Literal(
+                                            ast::Literal::String(format!(
+                                                "'{}'",
+                                                column_name.as_str()
+                                            )),
+                                        )));
+                                        args.push(column_expr);
                                     }
 
                                     // Replace FunctionCallStar with expanded FunctionCall
@@ -587,7 +649,8 @@ pub fn bind_and_rewrite_expr<'a>(
                     args,
                     filter_over,
                     order_by,
-                    ..
+                    distinctness: _distinctness,
+                    within_group: _within_group,
                 } => {
                     validate_function_tail(
                         name.as_str(),
@@ -608,6 +671,7 @@ pub fn bind_and_rewrite_expr<'a>(
             Ok(WalkControl::Continue)
         },
     )?;
+    read_literal_operands(top_level_expr, referenced_tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, referenced_tables.as_deref(), resolver)
 }
 
@@ -649,17 +713,29 @@ pub(crate) fn validate_function_tail(
     has_order_by: bool,
     resolver: &CatalogContext,
 ) -> Result<()> {
-    if !has_order_by && filter_over.filter_clause.is_none() && filter_over.over_clause.is_none() {
+    let has_filter = filter_over.filter_clause.is_some();
+    let has_over = filter_over.over_clause.is_some();
+    if !has_order_by && !has_filter && !has_over {
         return Ok(());
     }
+    // SQLite refuses ORDER BY together with OVER when it parses the call. In
+    // the other calls it reports OVER first, then FILTER, then ORDER BY.
+    let error = || LimboError::InvalidFunctionType {
+        name: name.to_string(),
+        clause: if has_over && !has_order_by {
+            AggregateClause::Over
+        } else if has_filter && !has_over {
+            AggregateClause::Filter
+        } else {
+            AggregateClause::OrderBy
+        },
+    };
     let func = match resolver.resolve_function(name, arg_count) {
         Ok(func) => func,
         // SQLite reports OVER on a scalar function before a wrong argument count.
-        Err(err) if filter_over.over_clause.is_some() => {
-            match crate::dialect::engine::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(Func::Scalar(_))) => {
-                    crate::bail_parse_error!("{} may not be used as a window function", name)
-                }
+        Err(err) if has_over => {
+            match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
+                Ok(Some(Func::Scalar(_))) => return Err(error()),
                 _ => return Err(err),
             }
         }
@@ -668,54 +744,47 @@ pub(crate) fn validate_function_tail(
     match func {
         Some(Func::Agg(_) | Func::Window(_)) | None => Ok(()),
         Some(Func::External(func)) if func.func.is_aggregate() => Ok(()),
-        _ if has_order_by => {
-            crate::bail_parse_error!("ORDER BY may not be used with non-aggregate {}()", name)
-        }
-        _ if filter_over.over_clause.is_some() => {
-            crate::bail_parse_error!("{} may not be used as a window function", name)
-        }
-        _ => crate::bail_parse_error!("FILTER may not be used with non-aggregate {}()", name),
+        _ => Err(error()),
     }
 }
 
-/// Bind an unqualified name to a column of an outer query, closest scope first.
+/// Bind an unqualified name to a column or an alias of an enclosing query,
+/// nearest query first. In one query the tables come before the aliases, as in
+/// SQLite's lookupName walking the NameContext chain.
 ///
-/// Within one scope the outer query's USING rules apply, as they do in that
+/// Within one query the outer query's USING rules apply, as they do in that
 /// query itself (see [unqualified_column_sources]). In
 /// `SELECT (SELECT a) FROM t1 FULL JOIN t2 USING(a)`, the inner `a` is the
-/// merged value of `t1.a` and `t2.a`, not just `t1.a`.
-fn resolve_unqualified_outer_column(
-    table_references: &TableReferences,
+/// merged value of `t1.a` and `t2.a`, not just `t1.a`. Without
+/// `enclosing_aliases`, only the tables of the enclosing queries are searched.
+fn resolve_unqualified_outer_name(
+    table_references: &mut TableReferences,
+    scope: &BindScope<'_>,
     column_name: &str,
+    enclosing_aliases: bool,
 ) -> Result<Option<ResolvedColumn>> {
-    // Definition-only entries let a FROM clause find a CTE by name; the CTE's
-    // columns are visible only after a FROM clause adds the table.
-    let outer_refs: Vec<&OuterQueryReference> = table_references
-        .outer_query_refs()
-        .iter()
-        .filter(|outer_ref| !outer_ref.cte_definition_only)
-        .collect();
-    let mut scope_depths: Vec<usize> = outer_refs.iter().map(|r| r.scope_depth).collect();
-    scope_depths.sort_unstable();
-    scope_depths.dedup();
+    let outer_refs = table_references.outer_query_refs();
     let is_rowid_name = crate::translate::planner::ROWID_STRS
         .iter()
         .any(|name| name.eq_ignore_ascii_case(column_name));
-    for scope_depth in scope_depths {
-        let scope: Vec<&OuterQueryReference> = outer_refs
+    let deepest_table = outer_refs.iter().map(|r| r.scope_depth).max();
+    let mut enclosing_clause = scope.parent;
+    let mut scope_depth = 0;
+    while enclosing_clause.is_some() || deepest_table.is_some_and(|deepest| scope_depth <= deepest)
+    {
+        let tables: Vec<&OuterQueryReference> = outer_refs
             .iter()
-            .copied()
             .filter(|outer_ref| outer_ref.scope_depth == scope_depth)
             .collect();
         let has_declared_column = is_rowid_name
-            && scope.iter().any(|outer_ref| {
+            && tables.iter().any(|outer_ref| {
                 !matches!(
                     lookup_unqualified_column(&outer_ref.table, column_name, false),
                     ColumnLookup::Missing
                 )
             });
         let found = unqualified_column_sources(
-            &scope,
+            &tables,
             column_name,
             |outer_ref| outer_ref.join_info.as_ref(),
             |outer_ref| {
@@ -725,17 +794,100 @@ fn resolve_unqualified_outer_column(
         if found.ambiguous {
             crate::bail_parse_error!("ambiguous column name: {}", column_name);
         }
-        if found.sources.is_empty() {
-            continue;
+        if !found.sources.is_empty() {
+            return Ok(Some(merge_columns(found.sources.into_iter().map(
+                |(table_index, column_index)| {
+                    let outer_ref = tables[table_index];
+                    (outer_ref.internal_id, &outer_ref.table, column_index)
+                },
+            ))));
         }
-        return Ok(Some(merge_columns(found.sources.into_iter().map(
-            |(scope_index, column_index)| {
-                let outer_ref = scope[scope_index];
-                (outer_ref.internal_id, &outer_ref.table, column_index)
-            },
-        ))));
+        if let Some(result_column) = enclosing_clause
+            .filter(|_| enclosing_aliases)
+            .and_then(|clause| find_result_column_by_alias(clause.aliases, column_name))
+        {
+            return outer_result_column_value(table_references, result_column, column_name)
+                .map(Some);
+        }
+        enclosing_clause = enclosing_clause.and_then(|clause| clause.parent);
+        scope_depth += 1;
     }
     Ok(None)
+}
+
+/// A copy of an enclosing query's result column, to compute inside a subquery.
+///
+/// Fails with "no such column" when the copy cannot be computed in the
+/// subquery: aggregates, window functions and subqueries are computed in the
+/// enclosing query's own loop, and a table the subquery cannot read has no
+/// value there.
+fn outer_result_column_value(
+    table_references: &mut TableReferences,
+    result_column: &ResultSetColumn,
+    column_name: &str,
+) -> Result<ResolvedColumn> {
+    let mut source_columns = smallvec::SmallVec::new();
+    let mut rowids = Vec::new();
+    let mut can_compute = !result_column.contains_aggregates;
+    walk_expr(&result_column.expr, &mut |read: &Expr| {
+        match read {
+            Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
+                can_compute &= table_references
+                    .find_outer_query_ref_by_internal_id(*table)
+                    .is_some();
+                source_columns.push((*table, *column));
+            }
+            Expr::RowId {
+                table,
+                database: _database,
+            } => {
+                can_compute &= table_references
+                    .find_outer_query_ref_by_internal_id(*table)
+                    .is_some();
+                rowids.push(*table);
+            }
+            Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. }
+                if filter_over.over_clause.is_some() =>
+            {
+                can_compute = false;
+            }
+            Expr::Subquery(_)
+            | Expr::InSelect { .. }
+            | Expr::Exists(_)
+            | Expr::SubqueryResult { .. } => can_compute = false,
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    if !can_compute {
+        crate::bail_parse_error!("no such column: {}", column_name);
+    }
+    // An alias of an enclosing query can stand for that query's rowid.
+    for table in rowids {
+        table_references.mark_rowid_referenced(table);
+    }
+    Ok(ResolvedColumn {
+        expr: result_column.expr.clone(),
+        source_columns,
+    })
+}
+
+/// The first result column whose alias is `name`.
+fn find_result_column_by_alias<'a>(
+    result_columns: &'a [ResultSetColumn],
+    name: &str,
+) -> Option<&'a ResultSetColumn> {
+    result_columns.iter().find(|result_column| {
+        result_column
+            .alias
+            .as_ref()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(name))
+    })
 }
 
 /// Find one column by its unqualified name.
@@ -798,6 +950,7 @@ fn resolve_qualified_name(
     namespace: Option<NamespaceRef>,
     table_name: &str,
     column_name: &str,
+    excluded: &[TableInternalId],
 ) -> Result<QualifiedNameMatch> {
     let use_nearest_table_only = resolver
         .catalog
@@ -806,6 +959,9 @@ fn resolve_qualified_name(
     let mut table_found = false;
     let mut found = None;
     for joined_table in table_references.joined_tables() {
+        if excluded.contains(&joined_table.internal_id) {
+            continue;
+        }
         let candidate = match_qualified_name_in_table(
             &joined_table.table,
             joined_table.internal_id,
@@ -852,9 +1008,6 @@ fn resolve_qualified_name(
     let mut nearest_scope = None;
     let mut ambiguous = false;
     for outer_ref in table_references.outer_query_refs() {
-        if outer_ref.cte_definition_only {
-            continue;
-        }
         if nearest_scope.is_some_and(|scope| outer_ref.scope_depth > scope) {
             continue;
         }
@@ -1074,7 +1227,7 @@ fn bind_qualified_name(
 /// validated as `Expr::Literal(Literal::String(_))` during bind-time checks.
 pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> {
     match expr {
-        ast::Expr::Literal(ast::Literal::String(s)) => Ok(s.trim_matches('\'').to_string()),
+        ast::Expr::Literal(ast::Literal::String(s)) => Ok(crate::util::dequote(s)),
         _ => crate::bail_parse_error!("expected a string literal argument"),
     }
 }
@@ -1093,9 +1246,12 @@ pub(super) fn resolve_typedef_from_column(
     resolver: &Resolver,
 ) -> Option<Arc<TypeDef>> {
     let ty_str = match expr {
-        ast::Expr::Column { table, column, .. } => {
-            resolve_column_type_str(*table, *column, referenced_tables, resolver)?
-        }
+        ast::Expr::Column {
+            table,
+            column,
+            database: _database,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_column_type_str(*table, *column, referenced_tables, resolver)?,
         ast::Expr::Variable(var) => var.custom_type.as_ref()?.name.clone(),
         _ => return None,
     };
@@ -1122,9 +1278,21 @@ pub(super) fn resolve_struct_from_expr(
     resolver: &Resolver,
 ) -> Option<Arc<TypeDef>> {
     match expr {
-        ast::Expr::Column { .. } => resolve_typedef_from_column(expr, referenced_tables, resolver)
+        ast::Expr::Column {
+            database: _database,
+            table: _table,
+            column: _column,
+            is_rowid_alias: _is_rowid_alias,
+        } => resolve_typedef_from_column(expr, referenced_tables, resolver)
             .filter(|td| td.is_struct()),
-        ast::Expr::FunctionCall { name, args, .. } => {
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            distinctness: _distinctness,
+            order_by: _order_by,
+            within_group: _within_group,
+            filter_over: _filter_over,
+        } => {
             let normalized = crate::util::normalize_ident(name.as_str());
             match normalized.as_str() {
                 // union_extract(col, 'tag') → variant's type
@@ -1190,17 +1358,21 @@ pub(super) struct CustomTypeColumnMatch<'a> {
     type_def: &'a crate::schema::TypeDef,
 }
 
-/// Search all joined tables for a column named `col_name` with a struct/union type.
+/// Search the joined tables, except those in `excluded`, for a column named `col_name` with a struct/union type.
 /// Errors on ambiguity (>1 match). Returns `None` if no match.
 #[turso_macros::trace_stack]
 pub(super) fn find_custom_type_column<'a>(
     referenced_tables: &TableReferences,
     col_name: &str,
     resolver: &'a Resolver<'a>,
+    excluded: &[TableInternalId],
 ) -> crate::Result<Option<CustomTypeColumnMatch<'a>>> {
     let mut result: Option<CustomTypeColumnMatch<'a>> = None;
     let mut match_count = 0usize;
     for joined_table in referenced_tables.joined_tables().iter() {
+        if excluded.contains(&joined_table.internal_id) {
+            continue;
+        }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
             c.name
@@ -1282,8 +1454,9 @@ pub(super) fn try_resolve_nested_field_access<'a>(
     mid_name: &str,
     leaf_name: &str,
     resolver: &'a Resolver<'a>,
+    excluded: &[TableInternalId],
 ) -> crate::Result<Option<(Expr, TableInternalId, usize)>> {
-    let m = find_custom_type_column(referenced_tables, col_name, resolver)?;
+    let m = find_custom_type_column(referenced_tables, col_name, resolver, excluded)?;
     let Some(m) = m else {
         return Ok(None);
     };
@@ -1360,10 +1533,10 @@ pub(super) fn validate_custom_type_function_call(
     let normalized = crate::util::normalize_ident(name);
     match normalized.as_str() {
         // Arrays
-        "array" | "array_element" | "array_set_element" | "array_length" | "array_append"
-        | "array_prepend" | "array_cat" | "array_remove" | "array_contains" | "array_position"
-        | "array_slice" | "string_to_array" | "array_to_string" | "array_overlap"
-        | "array_contains_all" => {
+        "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
+        | "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_contains"
+        | "array_position" | "array_slice" | "string_to_array" | "array_to_string"
+        | "array_overlap" | "array_contains_all" => {
             resolver.require_custom_types("Array features")?;
         }
         // Structs

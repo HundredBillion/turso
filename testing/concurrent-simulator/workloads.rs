@@ -1,5 +1,7 @@
 //! Workload definitions for the simulator.
 
+use std::any::Any;
+
 use rand::{Rng, seq::IndexedRandom};
 use rand_chacha::ChaCha8Rng;
 use sql_generation::{
@@ -42,8 +44,23 @@ impl GenerationContext for WorkloadContext<'_> {
 /// A workload generates operations to be executed on a fiber.
 /// Returns Some(Operation) if an operation was generated, None if this
 /// workload couldn't be applied and another should be tried.
-pub trait Workload: Send + Sync {
+pub trait Workload: Any + Send + Sync {
     fn generate(&self, ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation>;
+
+    /// True for a read-only workload whose results a property examines. Swarm
+    /// testing never turns such a workload off. A write workload, such as
+    /// NextVal, can be off even if a property examines its results. Then the run
+    /// does not use that feature, so there is nothing to examine.
+    fn checks_results(&self) -> bool {
+        false
+    }
+
+    /// The type name without its module path and `Workload` suffix, for example `Begin`.
+    fn name(&self) -> &'static str {
+        let path = std::any::type_name::<Self>();
+        let name = path.rsplit_once("::").map_or(path, |(_, name)| name);
+        name.strip_suffix("Workload").unwrap_or(name)
+    }
 }
 
 // ============================================================================
@@ -78,6 +95,10 @@ impl Workload for IntegrityCheckWorkload {
             return None;
         }
         Some(Operation::IntegrityCheck)
+    }
+
+    fn checks_results(&self) -> bool {
+        true
     }
 }
 
@@ -120,6 +141,10 @@ impl Workload for SimpleSelectWorkload {
         };
 
         Some(Operation::SimpleSelect { table_name, key })
+    }
+
+    fn checks_results(&self) -> bool {
+        true
     }
 }
 
@@ -695,6 +720,10 @@ impl Workload for CurrValWorkload {
         let seq_name = ctx.sim_state.sequences.pick(rng)?.0.clone();
         Some(Operation::CurrVal { seq_name })
     }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
 }
 
 /// Call nextval() on a random existing sequence.
@@ -945,6 +974,10 @@ impl Workload for FtsMatchWorkload {
             word: word.to_string(),
         })
     }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
 }
 
 pub const UPSERT_SIM_TABLE: &str = "upsert_unique_sim";
@@ -976,9 +1009,113 @@ impl Workload for UpsertRowidWorkload {
     }
 }
 
+pub const SCAN_SIM_TABLE: &str = "scan_sim";
+pub const SCAN_SIM_INDEX: &str = "scan_sim_k";
+
+/// A row of `SCAN_SIM_TABLE` with ID `id` has `u = id + SCAN_SIM_UNIQUE_OFFSET`. So the
+/// UNIQUE index on `u` names one row for each ID, and an INSERT OR REPLACE never deletes a
+/// row with a different ID through it.
+pub const SCAN_SIM_UNIQUE_OFFSET: i64 = 1_000_000;
+
+/// A small range of IDs and keys makes connections change the same rows and index entries.
+const SCAN_SIM_MAX_ID: i64 = 300;
+const SCAN_SIM_MAX_KEY: i64 = 40;
+
+pub fn scan_sim_schema() -> Vec<(String, String)> {
+    vec![
+        (
+            SCAN_SIM_TABLE.to_string(),
+            format!(
+                "CREATE TABLE IF NOT EXISTS {SCAN_SIM_TABLE} \
+                 (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, u INTEGER UNIQUE)"
+            ),
+        ),
+        (
+            SCAN_SIM_INDEX.to_string(),
+            format!("CREATE INDEX IF NOT EXISTS {SCAN_SIM_INDEX} ON {SCAN_SIM_TABLE}(k)"),
+        ),
+    ]
+}
+
+fn scan_sim_key_range(rng: &mut ChaCha8Rng) -> (i64, i64) {
+    let lo = rng.random_range(-1..SCAN_SIM_MAX_KEY);
+    let hi = lo + rng.random_range(0..=SCAN_SIM_MAX_KEY / 2);
+    (lo, hi)
+}
+
+/// Write rows of `SCAN_SIM_TABLE`. Some writes read the table or its index in the same
+/// statement: an UPDATE that changes the index key that it scans, an UPDATE with a
+/// subquery that reads the rows that the statement writes, and a DELETE of a key range.
+pub struct ScanSimWriteWorkload;
+
+impl Workload for ScanSimWriteWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let (lo, hi) = scan_sim_key_range(rng);
+        let operation = match rng.random_range(0..10) {
+            0..=4 => {
+                let id = rng.random_range(0..SCAN_SIM_MAX_ID);
+                let k = if rng.random_bool(0.05) {
+                    "NULL".to_string()
+                } else {
+                    rng.random_range(0..SCAN_SIM_MAX_KEY).to_string()
+                };
+                let v = rng.random_range(0..1000);
+                let u = id + SCAN_SIM_UNIQUE_OFFSET;
+                Operation::Execute {
+                    sql: format!(
+                        "INSERT OR REPLACE INTO {SCAN_SIM_TABLE} VALUES ({id}, {k}, {v}, {u})"
+                    ),
+                }
+            }
+            5..=6 => {
+                let delta = *[-3, -1, 1, 2].choose(rng).expect("deltas are not empty");
+                Operation::WriteScanSim {
+                    sql: format!(
+                        "UPDATE {SCAN_SIM_TABLE} SET k = k + {delta} \
+                         WHERE k BETWEEN {lo} AND {hi} RETURNING id"
+                    ),
+                }
+            }
+            7..=8 => {
+                let first = rng.random_range(0..SCAN_SIM_MAX_ID);
+                let last = first + rng.random_range(0..SCAN_SIM_MAX_ID / 4);
+                Operation::WriteScanSim {
+                    sql: format!(
+                        "UPDATE {SCAN_SIM_TABLE} SET v = \
+                         (SELECT count(*) FROM {SCAN_SIM_TABLE} AS b WHERE b.k = {SCAN_SIM_TABLE}.k) \
+                         WHERE id BETWEEN {first} AND {last} RETURNING id"
+                    ),
+                }
+            }
+            _ => Operation::WriteScanSim {
+                sql: format!(
+                    "DELETE FROM {SCAN_SIM_TABLE} WHERE k BETWEEN {lo} AND {lo} + 1 RETURNING id"
+                ),
+            },
+        };
+        Some(operation)
+    }
+}
+
+/// Compare the rows of `SCAN_SIM_TABLE` that several access paths return, using
+/// [`Operation::CompareScans`].
+pub struct ScanSimCompareWorkload;
+
+impl Workload for ScanSimCompareWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        let (lo, hi) = scan_sim_key_range(rng);
+        Some(Operation::CompareScans { lo, hi })
+    }
+
+    fn checks_results(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use turso_core::SessionRole;
 
     use rand::SeedableRng;
     use sql_generation::{
@@ -1076,7 +1213,9 @@ mod tests {
     fn json_workload_variants_execute() {
         let io = Arc::new(MemoryIO::new());
         let database = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
-        let connection = database.connect(ConnectOpts::new()).unwrap();
+        let connection = database
+            .connect(ConnectOpts::new())
+            .unwrap();
         let document =
             r#"{"id":1,"meta":{"active":true},"items":[1,2,{"value":3}],"nullable":null}"#;
         let patch = r#"{"patched":true}"#;

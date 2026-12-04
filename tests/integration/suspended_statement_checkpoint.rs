@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use turso_core::{ConnectOpts, Connection, Database, LimboError, MemoryYieldIO, StepResult, IO};
+use turso_core::{
+    ConnectOpts, Connection, Database, LimboError, MemoryYieldIO, SessionRole, StepResult, IO,
+};
 use turso_sqlite::SqliteDialect;
 
 fn open_conn(io: Arc<MemoryYieldIO>, path: &str) -> Arc<Connection> {

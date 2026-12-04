@@ -1,9 +1,8 @@
 //! Translation of VACUUM statements to VDBE bytecode.
 
+use crate::ast::{Expr, Name, SubqueryType};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    bind_and_rewrite_expr, expr_vector_size, translate_expr, BindingBehavior,
-};
+use crate::translate::expr::{bind_and_rewrite_expr, expr_vector_size, translate_expr, BindScope};
 use crate::translate::plan::{EvalAt, TableReferences};
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
@@ -12,7 +11,6 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::Insn;
 use crate::{bail_parse_error, Connection, Result, TEMP_DB_ID};
 use crate::{sync::Arc, LimboError};
-use turso_parser::ast::{Expr, Name, SubqueryType};
 
 /// Translate a VACUUM statement into VDBE bytecode.
 ///
@@ -44,9 +42,8 @@ pub fn translate_vacuum(
             bind_and_rewrite_expr(
                 &mut dest_expr,
                 Some(&mut TableReferences::new(vec![], vec![])),
-                None,
+                &BindScope::default(),
                 resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
             )?;
             let mut subqueries = Vec::new();
             plan_subqueries_in_expr_without_from_clause(
@@ -59,7 +56,9 @@ pub fn translate_vacuum(
             match &dest_expr {
                 Expr::SubqueryResult {
                     query_type: SubqueryType::RowValue { num_regs, .. },
-                    ..
+                    subquery_id: _subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
                 } if *num_regs != 1 => {
                     bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
                 }

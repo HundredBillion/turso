@@ -12,7 +12,9 @@ use std::{
         Arc,
     },
 };
-use turso_core::{ConnectOpts, Connection, ConnectionHooks, LimboError, SavepointMemo, StepResult};
+use turso_core::{
+    ConnectOpts, Connection, ConnectionHooks, LimboError, SavepointMemo, SessionRole, StepResult,
+};
 use turso_ext::{
     AggCtx, ContextDestructor, FinalizeFunction, InitAggFunction, ResultCode, ScalarDerive,
     ScalarFunc, ScalarFunction, StepFunction, Value as ExtValue, ValueDestructor,
@@ -26,11 +28,15 @@ static CTX_DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
 fn connection_context_is_typed_and_isolated(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let db = tmp_db.limbo_database();
     let context = Arc::new(std::sync::Mutex::new(7i64));
-    let first = db.connect_with_context(ConnectOpts::new(), context.clone())?;
+    let first =
+        db.connect_with_context(ConnectOpts::new(), context.clone())?;
     let first_clone = first.clone();
-    let second =
-        db.connect_with_context(ConnectOpts::new(), Arc::new(std::sync::Mutex::new(19i64)))?;
-    let shared = db.connect_with_context(ConnectOpts::new(), context.clone())?;
+    let second = db.connect_with_context(
+        ConnectOpts::new(),
+        Arc::new(std::sync::Mutex::new(19i64)),
+    )?;
+    let shared =
+        db.connect_with_context(ConnectOpts::new(), context.clone())?;
     let plain = db.connect(ConnectOpts::new())?;
 
     assert!(std::ptr::eq(
@@ -923,6 +929,12 @@ fn managed_aggregate_variadic_callbacks_receive_callsite_arg_count(
     let empty: Vec<(i64,)> =
         conn.exec_rows("SELECT managed_variadic_sum(first) FROM variadic_items WHERE 0");
     assert_eq!(empty, vec![(0,)]);
+
+    // The WHERE clause loads 100 and 200 before the aggregate arguments do.
+    let shared_constants: Vec<(i64,)> = conn.exec_rows(
+        "SELECT managed_variadic_sum(100, 200) FROM variadic_items WHERE first < 200 AND second < 100",
+    );
+    assert_eq!(shared_constants, vec![(604,)]);
 
     unregister_extension_function(&conn, "managed_variadic_sum")?;
     assert_eq!(counters.context_drops.load(AtomicOrdering::SeqCst), 1);

@@ -20,6 +20,8 @@ pub(super) fn emit_array_element_loop(
     });
 
     let reg_len = program.alloc_register();
+    let reg_lower_bound = program.alloc_register();
+    let reg_last = program.alloc_register();
     let reg_idx = program.alloc_register();
     let reg_elem = program.alloc_register();
     let reg_acc = program.alloc_register();
@@ -47,10 +49,23 @@ pub(super) fn emit_array_element_loop(
         target_pc: done_label,
         jump_if_null: false,
     });
-    // reg_idx is the 1-based array index for ArrayElement (PG convention)
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: reg_idx,
+    program.emit_insn(Insn::ArrayLowerBound {
+        reg,
+        dest: reg_lower_bound,
+    });
+    program.emit_insn(Insn::Copy {
+        src_reg: reg_lower_bound,
+        dst_reg: reg_idx,
+        extra_amount: 0,
+    });
+    program.emit_insn(Insn::Add {
+        lhs: reg_lower_bound,
+        rhs: reg_len,
+        dest: reg_last,
+    });
+    program.emit_insn(Insn::AddImm {
+        register: reg_last,
+        value: -1,
     });
     // A NULL accumulator starts a new array_agg.
     program.emit_insn(Insn::Null {
@@ -64,7 +79,7 @@ pub(super) fn emit_array_element_loop(
 
     program.emit_insn(Insn::Gt {
         lhs: reg_idx,
-        rhs: reg_len,
+        rhs: reg_last,
         target_pc: loop_end_label,
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
@@ -75,6 +90,7 @@ pub(super) fn emit_array_element_loop(
         array_reg: reg,
         index_reg: reg_idx,
         dest: reg_elem,
+        subscript: None,
     });
 
     transform_element(program, reg_elem)?;
@@ -87,6 +103,7 @@ pub(super) fn emit_array_element_loop(
             delimiter: 0,
             func: array_agg.clone(),
             collation: CollationSeq::BINARY,
+            minmax_keeps_best_reg: None,
         }),
     });
 
@@ -102,11 +119,16 @@ pub(super) fn emit_array_element_loop(
     program.emit_insn(Insn::AggFinal {
         register: reg_acc,
         func: array_agg,
+        collation: None,
     });
     program.emit_insn(Insn::Copy {
         src_reg: reg_acc,
         dst_reg: reg,
         extra_amount: 0,
+    });
+    program.emit_insn(Insn::ArraySetLowerBound {
+        reg,
+        bound_reg: reg_lower_bound,
     });
 
     program.preassign_label_to_next_insn(done_label);
@@ -216,14 +238,26 @@ pub(super) fn emit_array_encode_as(
     target: ArrayEncodeTarget,
 ) -> Result<()> {
     if let Some(resolved) = resolved {
-        if resolved.has_encode_or_coerce() {
+        if resolved.has_encode_or_coerce() || resolved.is_domain() {
             emit_array_leaf_loop(
                 program,
                 reg,
                 col.array_dimensions(),
                 ArrayInput::Text(&target),
                 |program, leaf_reg| {
-                    emit_store_value(program, resolved, leaf_reg, &col.ty_params, resolver)
+                    emit_store_value(
+                        program,
+                        resolved,
+                        leaf_reg,
+                        Coerce::WithArgs(&col.ty_params),
+                        resolver,
+                    )?;
+                    if resolved.is_domain() {
+                        emit_element_domain_constraints(
+                            program, resolved, col, leaf_reg, resolver,
+                        )?;
+                    }
+                    Ok(())
                 },
             )?;
         }
@@ -252,6 +286,32 @@ pub(super) fn emit_array_encode_as(
         }),
     });
     Ok(())
+}
+
+/// Checks the stored array element in `leaf_reg` against the NOT NULL and
+/// CHECK constraints of its domain `resolved`, as a CAST to the domain does:
+/// the CHECKs see the element after DECODE. Each element of a `d[]` column is
+/// a value of domain `d`; the array itself is not, and may be NULL.
+fn emit_element_domain_constraints(
+    program: &mut ProgramBuilder,
+    resolved: &crate::schema::ResolvedType,
+    col: &Column,
+    leaf_reg: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    let element_type = ColumnCustomType {
+        type_def: Arc::clone(&resolved.chain[0]),
+        params: col.ty_params.clone(),
+    }
+    .type_name();
+    let decoded_reg = program.alloc_register();
+    program.emit_insn(Insn::Copy {
+        src_reg: leaf_reg,
+        dst_reg: decoded_reg,
+        extra_amount: 0,
+    });
+    emit_decode(program, resolved, decoded_reg, resolver)?;
+    emit_domain_cast_constraints(program, resolved, &element_type, decoded_reg, resolver)
 }
 
 /// Emit bytecode that turns the array an array column `col` stores, in `reg`,
@@ -336,23 +396,13 @@ pub(crate) fn emit_custom_type_encode_columns(
             continue;
         };
 
-        let skip_label = if !resolved.not_null() {
-            // Skip NULL values: jump over encode if NULL
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IsNull {
-                reg,
-                target_pc: label,
-            });
-            Some(label)
-        } else {
-            None
-        };
-
-        emit_store_value(program, &resolved, reg, &col.ty_params, resolver)?;
-
-        if let Some(label) = skip_label {
-            program.preassign_label_to_next_insn(label);
-        }
+        emit_store_value(
+            program,
+            &resolved,
+            reg,
+            Coerce::WithArgs(&col.ty_params),
+            resolver,
+        )?;
     }
     Ok(())
 }
