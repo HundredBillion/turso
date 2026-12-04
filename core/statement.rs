@@ -950,6 +950,28 @@ impl Statement {
             .map_err(|error| self.format_error(error))
     }
 
+    /// Runs one step of this subprogram with `caller_registers`, the registers
+    /// of the program that runs it, lent to it. The subprogram reads its
+    /// parameters in these registers through `param_registers`, so the call
+    /// copies no parameters. Moving the registers moves one boxed slice. The
+    /// registers go back to the caller after the step, whatever its result:
+    /// after an IO yield, the statement of the caller can be reset or dropped,
+    /// and it must own its registers then.
+    pub(crate) fn step_subprogram_with_caller_registers(
+        &mut self,
+        caller_registers: &mut vdbe::registers::Registers,
+        param_registers: &crate::sync::Arc<[usize]>,
+    ) -> Result<StepResult> {
+        let no_registers = vdbe::registers::Registers::new(0, caller_registers.nan_policy());
+        self.state.lend_caller_registers(
+            std::mem::replace(caller_registers, no_registers),
+            crate::sync::Arc::clone(param_registers),
+        );
+        let result = self.step_subprogram();
+        *caller_registers = self.state.take_caller_registers();
+        result
+    }
+
     /// Fast step for trigger/FK subprograms: skips reprepare checks, timeout
     /// arming, busy handler, metrics recording, and schema retry.
     /// The parent statement handles all of those concerns.
@@ -1500,11 +1522,8 @@ impl Statement {
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when this connection does not have the experimental
-    ///   custom-types feature enabled. This API is the public surface of the
-    ///   custom-types system; callers must opt in by enabling
-    ///   `--experimental-custom-types` (or `DatabaseOpts::with_custom_types`)
-    ///   before they can rely on it.
+    /// - `Err(_)` when the connection is in SQLite mode, which has no
+    ///   custom types.
     /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
     ///   of bounds, when the result column has no schema column behind it
     ///   and its value may be a blob or anything (including arithmetic on a
@@ -1521,7 +1540,7 @@ impl Statement {
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
         if !self.connection.experimental_custom_types_enabled() {
             return Err(LimboError::ParseError(
-                "get_column_type_info requires --experimental-custom-types".to_string(),
+                "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
         }
         if self.query_mode != QueryMode::Normal {

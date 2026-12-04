@@ -571,6 +571,7 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => matches!(
                 crate::function::Func::resolve_function(name.as_str(), args.len()),
                 Ok(Some(crate::function::Func::Json(_)))
@@ -1117,10 +1118,9 @@ pub fn group_by_emit_row_phase<'a>(
             agg_result_reg,
             &t_ctx.resolver,
         )?;
-        t_ctx.resolver.cache_expr_reg(
+        t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Owned(agg.original_expr.clone()),
             agg_result_reg,
-            false,
         );
     }
 

@@ -1533,7 +1533,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                 joined_tables,
                 constraints,
                 order_target,
-                schema,
+                planning_context.resolver,
             ),
             _ => false,
         };
@@ -1765,7 +1765,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                                     joined_tables,
                                     constraints,
                                     order_target,
-                                    schema,
+                                    planning_context.resolver,
                                 )
                             } else {
                                 false
@@ -1816,7 +1816,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
                                 joined_tables,
                                 constraints,
                                 order_target,
-                                schema,
+                                planning_context.resolver,
                             )
                         } else {
                             false
@@ -3362,6 +3362,7 @@ mod tests {
             name: Ident::new("sqlite_autoindex_test_table_1".to_string()),
             table_name: "test_table".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "id",
                 0,
@@ -3374,6 +3375,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         available_indexes.insert_for_table_name(
             table_references.joined_tables(),
@@ -3460,6 +3462,7 @@ mod tests {
             name: Ident::new("index1".to_string()),
             table_name: "table1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "id",
                 0,
@@ -3472,6 +3475,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "table1", VecDeque::from([index1]));
 
@@ -3603,6 +3607,7 @@ mod tests {
                 let index = Arc::new(Index {
                     name: Ident::new(index_name),
                     where_clause: None,
+                    prefilter: None,
                     table_name: table_name.to_string(),
                     columns: crate::alloc::vec![IndexColumn::new(
                         "id",
@@ -3616,6 +3621,7 @@ mod tests {
                     index_method: None,
                     on_conflict: None,
                     constraint_name: None,
+                    bound: None,
                 });
                 available_indexes.insert_for_table_name(
                     &joined_tables,
@@ -3627,6 +3633,7 @@ mod tests {
             name: Ident::new("orders_customer_id_idx".to_string()),
             table_name: "orders".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "customer_id",
                 1,
@@ -3639,11 +3646,13 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let order_id_idx = Arc::new(Index {
             name: Ident::new("order_items_order_id_idx".to_string()),
             table_name: "order_items".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "order_id",
                 1,
@@ -3656,6 +3665,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
 
         available_indexes.push_front_for_table_name(&joined_tables, "orders", customer_id_idx);
@@ -4159,6 +4169,7 @@ mod tests {
             name: Ident::new("idx_xy".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![
                 IndexColumn::new("x", 0, crate::translate::collate::CollationSeq::BINARY),
                 IndexColumn::new("y", 1, crate::translate::collate::CollationSeq::BINARY),
@@ -4170,6 +4181,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
 
         let mut available_indexes = AvailableIndexes::default();
@@ -4264,6 +4276,7 @@ mod tests {
             name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![
                 IndexColumn::new("c1", 0, crate::translate::collate::CollationSeq::BINARY),
                 IndexColumn::new("c2", 1, crate::translate::collate::CollationSeq::BINARY),
@@ -4276,6 +4289,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let table = Table::BTree(table);
         joined_tables.push(JoinedTable {
@@ -4388,6 +4402,7 @@ mod tests {
             name: Ident::new("idx1".to_string()),
             table_name: "t1".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: IndexColumn::new_many(vec!["c1", "c2", "c3"]),
             root_page: 2,
             ephemeral: false,
@@ -4396,6 +4411,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let table = Table::BTree(table);
         joined_tables.push(JoinedTable {
@@ -4574,6 +4590,7 @@ mod tests {
             name: Ident::new(name.to_string()),
             table_name: table_name.to_string(),
             where_clause: None,
+            prefilter: None,
             columns: columns
                 .iter()
                 .map(|(name, pos_in_table)| {
@@ -4592,6 +4609,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         })
     }
 
@@ -4733,6 +4751,7 @@ mod tests {
             name: Ident::new("idx_t2_a".to_string()),
             table_name: "t2".to_string(),
             where_clause: None,
+            prefilter: None,
             columns: crate::alloc::vec![IndexColumn::new(
                 "a",
                 0,
@@ -4745,6 +4764,7 @@ mod tests {
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "t2", VecDeque::from([index_t2_a]));
 

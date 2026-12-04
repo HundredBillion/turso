@@ -9,9 +9,10 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bind_and_rewrite_expr, emit_constraint_values_decode, emit_stored_column,
-        emit_table_column, emit_user_facing_column_value, translate_expr_no_constant_opt,
-        walk_expr, BindScope, NoConstantOptReason, WalkControl,
+        bound_to_table, emit_column_expression_form, emit_constraint_values_decode,
+        emit_schema_condition_flag, emit_stored_column, emit_table_column,
+        translate_check_constraint_jumps, translate_expr_no_constant_opt, walk_expr,
+        NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -20,7 +21,7 @@ use super::{
         BitSet, HashJoinType, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
         TableReferences,
     },
-    planner::{TableMask, ROWID_STRS},
+    planner::TableMask,
     trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
     window::WindowMetadata,
 };
@@ -37,8 +38,9 @@ use crate::schema::{
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
+use crate::translate::expression_index::single_table_column_usage;
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::{Aggregate, ColumnMask};
+use crate::translate::plan::{ColumnMask, ColumnUsedMask};
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -51,12 +53,10 @@ use crate::{
     error::SQLITE_CONSTRAINT_CHECK,
     function::Func,
     sync::Arc,
-    util::{
-        check_expr_references_column, exprs_are_equivalent, normalize_ident, parse_numeric_literal,
-    },
+    util::{exprs_are_equivalent, normalize_ident, parse_numeric_literal},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -111,6 +111,9 @@ pub struct CachedExprReg<'a> {
     pub expr: Cow<'a, ast::Expr>,
     pub reg: usize,
     pub needs_decode: bool,
+    /// The [Resolver::query_level] of the query that computes the aggregate
+    /// call `expr` into `reg`, or None if `expr` is not such a call.
+    pub aggregate_of_query_level: Option<usize>,
 }
 
 pub type CachedExprRegHit = (usize, bool);
@@ -147,6 +150,8 @@ pub struct Resolver<'a> {
     /// The `needs_custom_type_decode` flag is true for hash-join payload registers
     /// that contain raw encoded values and need DECODE applied when read.
     pub expr_to_reg_cache: Vec<CachedExprReg<'a>>,
+    /// The number of queries that the code being made is nested in.
+    pub(crate) query_level: usize,
     /// The column each register stands for, where column references were
     /// rewritten to Expr::Register: index expressions and partial index WHERE
     /// clauses during INSERT and UPDATE, UPSERT DO UPDATE, and NEW./OLD. in
@@ -163,16 +168,6 @@ pub struct Resolver<'a> {
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder.
     self_table_scope: RefCell<Option<SelfTableScope>>,
-    /// One list per enclosing query, mirroring SQLite's NameContext chain
-    /// (resolve.c `resolveExprStep`). An aggregate whose argument columns
-    /// belong to an enclosing query is computed by that query, not by the
-    /// subquery it is written in. When a subquery resolves such an aggregate it
-    /// adds it to the enclosing query's list here (the last entry) instead of
-    /// keeping it, so the outer query never has to reach in and take it out
-    /// later. Each query adds an empty list before planning its subqueries and
-    /// removes it — folding the collected aggregates into its own aggregate
-    /// list — afterwards.
-    enclosing_query_aggregates: RefCell<Vec<Vec<Aggregate>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
@@ -303,8 +298,6 @@ impl<T> SubqueryMap<T> {
 /// What the outer query knows about the result columns of a subquery that
 /// gives one row, such as `(SELECT e FROM u)` or `(SELECT x, y FROM v)`.
 pub(crate) struct RowValueSubquery {
-    /// The register of the first result column.
-    pub(crate) result_reg_start: usize,
     pub(crate) columns: Vec<RowValueSubqueryColumn>,
 }
 
@@ -319,10 +312,9 @@ pub(crate) struct RowValueSubqueryColumn {
 }
 
 impl RowValueSubquery {
-    /// The column whose value is in `result_reg`.
-    pub(crate) fn column(&self, result_reg: usize) -> Option<&RowValueSubqueryColumn> {
-        self.columns
-            .get(result_reg.checked_sub(self.result_reg_start)?)
+    /// The result column at `index`.
+    pub(crate) fn column(&self, index: usize) -> Option<&RowValueSubqueryColumn> {
+        self.columns.get(index)
     }
 }
 
@@ -448,11 +440,11 @@ impl<'a> Resolver<'a> {
             ),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            query_level: 0,
             register_columns: HashMap::default(),
             row_value_subqueries: Rc::default(),
             in_subquery_column_types: Rc::default(),
             self_table_scope: RefCell::new(None),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml,
             automatic_index: true,
             defer_foreign_keys: false,
@@ -501,11 +493,11 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            query_level: self.query_level,
             register_columns: HashMap::default(),
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
@@ -524,11 +516,11 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: self.expr_to_reg_cache_enabled,
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
+            query_level: self.query_level,
             register_columns: self.register_columns.clone(),
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
@@ -539,6 +531,15 @@ impl<'a> Resolver<'a> {
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
+        }
+    }
+
+    /// Forks the resolver to make the code of a subquery, one query level
+    /// deeper.
+    pub(crate) fn fork_for_subquery(&self) -> Resolver<'a> {
+        Resolver {
+            query_level: self.query_level + 1,
+            ..self.fork_with_expr_cache()
         }
     }
 
@@ -685,61 +686,41 @@ impl<'a> Resolver<'a> {
         self.expr_to_reg_cache_enabled = true;
     }
 
-    /// Start collecting aggregates that this query's subqueries find to belong
-    /// to this query, before planning those subqueries.
-    /// [`Self::take_aggregates_from_subqueries`] retrieves them afterwards.
-    pub(crate) fn begin_collecting_aggregates_from_subqueries(&self) {
-        self.enclosing_query_aggregates
-            .borrow_mut()
-            .push(Vec::new());
-    }
-
-    /// Stop collecting and return the aggregates this query's subqueries moved
-    /// up to it.
-    pub(crate) fn take_aggregates_from_subqueries(&self) -> Vec<Aggregate> {
-        self.enclosing_query_aggregates
-            .borrow_mut()
-            .pop()
-            .unwrap_or_default()
-    }
-
-    /// Number of aggregates moved up so far to the innermost collecting query.
-    pub(crate) fn count_aggregates_moved_from_subqueries(&self) -> usize {
-        self.enclosing_query_aggregates
-            .borrow()
-            .last()
-            .map_or(0, Vec::len)
-    }
-
-    /// The function name of the aggregate at `index` among those moved up to
-    /// the innermost collecting query, if there is one.
-    pub(crate) fn aggregate_moved_from_subqueries(&self, index: usize) -> Option<String> {
-        self.enclosing_query_aggregates
-            .borrow()
-            .last()
-            .and_then(|collected| collected.get(index))
-            .map(|agg| agg.func.to_string())
-    }
-
-    /// Move an aggregate up to the innermost enclosing query that is
-    /// collecting. Returns false when there is none — the aggregate then stays
-    /// with the query that resolved it.
-    pub(crate) fn move_aggregate_to_enclosing_query(&self, agg: Aggregate) -> bool {
-        match self.enclosing_query_aggregates.borrow_mut().last_mut() {
-            Some(collected) => {
-                collected.push(agg);
-                true
-            }
-            None => false,
-        }
-    }
-
     pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize, needs_decode: bool) {
         self.expr_to_reg_cache.push(CachedExprReg {
             expr,
             reg,
             needs_decode,
+            aggregate_of_query_level: None,
         });
+    }
+
+    /// Caches `reg` as the register of the aggregate call `expr`, which this
+    /// query computes.
+    pub(crate) fn cache_aggregate_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
+        self.expr_to_reg_cache.push(CachedExprReg {
+            expr,
+            reg,
+            needs_decode: false,
+            aggregate_of_query_level: Some(self.query_level),
+        });
+    }
+
+    /// Returns the register of the aggregate `call` that the query
+    /// `queries_out` queries out computes. Like SQLite's AggInfo of a
+    /// TK_AGG_FUNCTION, an equal aggregate of another query does not count.
+    pub(crate) fn resolve_aggregate_of_query_reg(
+        &self,
+        call: &ast::Expr,
+        queries_out: usize,
+    ) -> Option<CachedExprRegHit> {
+        let level = self.query_level.checked_sub(queries_out)?;
+        self.expr_to_reg_cache
+            .iter()
+            .rev()
+            .filter(|entry| entry.aggregate_of_query_level == Some(level))
+            .find(|entry| exprs_are_equivalent(call, &entry.expr))
+            .map(|entry| (entry.reg, entry.needs_decode))
     }
 
     pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
@@ -1582,11 +1563,8 @@ pub fn emit_cdc_insns(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
@@ -1602,11 +1580,8 @@ pub fn emit_cdc_insns(
     if has_txn_id {
         let candidate_reg = program.alloc_register();
         emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-        let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        };
+        let conn_txn_id_fn_ctx =
+            crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
         program.emit_insn(Insn::Function {
             constant_mask: 0,
             start_reg: crate::vdbe::insn::to_u32(candidate_reg),
@@ -1706,11 +1681,8 @@ pub fn emit_cdc_commit_insns(
     program.mark_last_insn_constant();
 
     // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
@@ -1722,11 +1694,8 @@ pub fn emit_cdc_commit_insns(
     // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
+    let conn_txn_id_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
@@ -1791,11 +1760,8 @@ pub fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let is_autocommit_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
     let autocommit_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
@@ -1824,11 +1790,10 @@ pub fn emit_cdc_autocommit_commit(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
                 dest: crate::vdbe::insn::to_u32(txn_id_reg),
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
+                func: crate::function::FuncCtx::new(
+                    Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+                    1,
+                ),
             });
             program.emit_insn(Insn::Eq {
                 lhs: txn_id_reg,
@@ -1879,11 +1844,10 @@ pub fn emit_cdc_explicit_commit_insns(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
         dest: crate::vdbe::insn::to_u32(txn_id_reg),
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            1,
+        ),
     });
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
@@ -2164,7 +2128,8 @@ pub(crate) fn emit_columns_and_dependencies(
         };
         pairs.push((col, reg));
     }
-    let dml_ctx = DmlColumnContext::from_column_reg_mapping(pairs.into_iter(), DmlRowForm::Stored);
+    let dml_ctx =
+        DmlColumnContext::from_column_reg_mapping(pairs.into_iter(), None, DmlRowForm::Stored);
     if targets
         .iter()
         .all(|&idx| !table.columns()[idx].is_rowid_alias())
@@ -2188,24 +2153,20 @@ pub(crate) fn emit_columns_and_dependencies(
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table_references: &mut TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        bind_and_rewrite_expr(
-            &mut expr,
-            Some(table_references),
-            &BindScope::default(),
-            resolver,
-        )?;
-
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
+        let expr = bound_to_table(expr, table_internal_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id: table_internal_id,
             referenced_tables: table_references.clone(),
@@ -2245,9 +2206,10 @@ pub(crate) fn emit_index_column_value_old_image(
 }
 
 /// Emit code that evaluates a partial index's WHERE for the row under the table
-/// cursor, and return the register that holds the result. Return None for an
-/// index without a WHERE. The columns are read from the table cursor because it
-/// can be on a different row than a scan cursor, e.g. the row that REPLACE deletes.
+/// cursor, and return the register that holds 1 when the row is in the index,
+/// and 0 when the WHERE is false or NULL. Return None for an index without a
+/// WHERE. The columns are read from the table cursor because it can be on a
+/// different row than a scan cursor, e.g. the row that REPLACE deletes.
 pub(crate) fn emit_partial_index_where_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2256,19 +2218,19 @@ pub(crate) fn emit_partial_index_where_old_image(
     table_internal_id: TableInternalId,
     index: &Index,
 ) -> Result<Option<usize>> {
-    let Some(where_clause) = index.bind_where_expr(Some(table_references), resolver)? else {
+    let Some(where_clause) = index.bound_where_clause() else {
         return Ok(None);
     };
+    let where_clause = bound_to_table(where_clause, table_internal_id);
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
-        translate_expr_no_constant_opt(
+        emit_schema_condition_flag(
             program,
-            Some(table_references),
+            table_references,
             &where_clause,
             result_reg,
             resolver,
-            NoConstantOptReason::RegisterReuse,
         )
     })?;
     Ok(Some(result_reg))
@@ -2303,30 +2265,20 @@ fn emit_index_column_value_new_image(
     columns: &[Column],
     columns_start_reg: usize,
     rowid_reg: usize,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
     layout: &ColumnLayout,
     table: &Arc<BTreeTable>,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
-        let column_regs: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if col.is_rowid_alias() {
-                    rowid_reg
-                } else {
-                    layout.to_register(columns_start_reg, i)
-                }
-            })
-            .collect();
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
         crate::translate::expr::emit_dml_expr_index_value(
             program,
             resolver,
             expr,
-            columns,
-            &column_regs,
+            layout.row_registers(columns, columns_start_reg, rowid_reg),
+            rowid_reg,
             table,
             dest_reg,
         )?;
@@ -2334,13 +2286,13 @@ fn emit_index_column_value_new_image(
         let col_in_table = columns
             .get(idx_col.pos_in_table)
             .expect("column index out of bounds");
-        let src_reg = if col_in_table.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(columns_start_reg, idx_col.pos_in_table)
-        };
         program.emit_insn(Insn::Copy {
-            src_reg,
+            src_reg: layout.column_register(
+                columns_start_reg,
+                rowid_reg,
+                idx_col.pos_in_table,
+                col_in_table,
+            ),
             dst_reg: dest_reg,
             extra_amount: 0,
         });
@@ -2348,63 +2300,30 @@ fn emit_index_column_value_new_image(
     Ok(())
 }
 
-/// Emit bytecode for evaluating CHECK constraints.
+/// Emit bytecode for evaluating CHECK constraints, each with its expression
+/// bound to the first table of `referenced_tables`.
 /// Assumes the resolver cache is already populated with column-to-register mappings.
 #[allow(clippy::too_many_arguments)]
 fn emit_check_constraint_bytecode(
     program: &mut ProgramBuilder,
-    check_constraints: &[CheckConstraint],
+    check_constraints: &[(&CheckConstraint, ast::Expr)],
     resolver: &mut Resolver,
     or_conflict: ResolveType,
     halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
-    referenced_tables: Option<&TableReferences>,
+    referenced_tables: &TableReferences,
     table_name: &str,
     column_mappings: &[(&str, usize)],
 ) -> Result<()> {
-    for check_constraint in check_constraints {
-        let expr_result_reg = program.alloc_register();
-
-        let mut rewritten_expr = check_constraint.expr.clone();
-        if let Some(referenced_tables) = referenced_tables {
-            let mut binding_tables = referenced_tables.clone();
-            if let Some(joined_table) = binding_tables.joined_tables_mut().first_mut() {
-                // CHECK expressions come from schema SQL and may use the base table name
-                // even when the query references the table through an alias.
-                joined_table.identifier = table_name.to_string();
-                joined_table.has_alias = false;
-            }
-            bind_and_rewrite_expr(
-                &mut rewritten_expr,
-                Some(&mut binding_tables),
-                &BindScope::default(),
-                resolver,
-            )?;
-        }
-
-        translate_expr_no_constant_opt(
+    for (check_constraint, bound_expr) in check_constraints {
+        let constraint_passed_label = program.allocate_label();
+        translate_check_constraint_jumps(
             program,
             referenced_tables,
-            &rewritten_expr,
-            expr_result_reg,
+            bound_expr,
+            constraint_passed_label,
             resolver,
-            NoConstantOptReason::RegisterReuse,
         )?;
-
-        // CHECK constraint passes if the result is NULL or non-zero (truthy)
-        let constraint_passed_label = program.allocate_label();
-
-        // NULL means unknown, which passes CHECK constraints in SQLite
-        program.emit_insn(Insn::IsNull {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-        });
-
-        program.emit_insn(Insn::If {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-            jump_if_null: false,
-        });
 
         // SQLite reports a failed CHECK by its constraint name, or by the
         // expression's source text exactly as the user wrote it.
@@ -2435,15 +2354,8 @@ fn emit_check_constraint_bytecode(
                     col_regs,
                     col_names,
                 );
-                if let Some(table) = referenced_tables
-                    .and_then(|tables| tables.joined_tables().first())
-                    .and_then(|joined_table| joined_table.table.btree())
-                {
-                    // Turn off the column register cache, or a column named
-                    // `value` would replace the `value` that DECODE reads.
-                    resolver.expr_to_reg_cache_enabled = false;
+                if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
                     emit_constraint_values_decode(program, resolver, &table, &mut constraint_info)?;
-                    resolver.enable_expr_to_reg_cache();
                 }
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
@@ -2458,16 +2370,6 @@ fn emit_check_constraint_bytecode(
         program.preassign_label_to_next_insn(constraint_passed_label);
     }
     Ok(())
-}
-
-/// Returns true if the CHECK constraint expression references any column whose
-/// normalized name is in `column_names`. This is used during UPDATE to skip
-/// CHECK constraints that only reference columns not in the SET clause, matching
-/// SQLite's optimization behavior.
-fn check_expr_references_columns(expr: &ast::Expr, column_names: &HashSet<String>) -> bool {
-    column_names
-        .iter()
-        .any(|name| check_expr_references_column(expr, name))
 }
 
 /// Emit CHECK constraint evaluation with resolver cache setup and teardown.
@@ -2486,10 +2388,20 @@ pub(crate) fn emit_check_constraints<'a>(
     or_conflict: ResolveType,
     halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
-    referenced_tables: Option<&TableReferences>,
+    referenced_tables: &TableReferences,
 ) -> Result<()> {
     if connection.check_constraints_ignored() || check_constraints.is_empty() {
         return Ok(());
+    }
+    let target = &referenced_tables.joined_tables()[0];
+    let mut read_columns = ColumnUsedMask::default();
+    let mut bound_checks = Vec::with_capacity(check_constraints.len());
+    for check in check_constraints {
+        let expr = bound_to_table(check.bound_expr(), target.internal_id);
+        if let Some((_, columns)) = single_table_column_usage(&expr) {
+            read_columns.union_with(&columns)?;
+        }
+        bound_checks.push((check, expr));
     }
     with_columns_in_registers(
         program,
@@ -2497,17 +2409,12 @@ pub(crate) fn emit_check_constraints<'a>(
         table,
         rowid_reg,
         stored_columns,
-        referenced_tables,
-        |col_name| {
-            let normalized_name = normalize_ident(col_name);
-            check_constraints
-                .iter()
-                .any(|check| check_expr_references_column(&check.expr, &normalized_name))
-        },
+        target,
+        &read_columns,
         |program, resolver, stored_column_mappings| {
             emit_check_constraint_bytecode(
                 program,
-                check_constraints,
+                &bound_checks,
                 resolver,
                 or_conflict,
                 halt_on_error,
@@ -2520,12 +2427,13 @@ pub(crate) fn emit_check_constraints<'a>(
     )
 }
 
-/// Runs `emit` with the resolver reading the columns of a row of `table`
-/// from registers instead of a cursor: the rowid from `rowid_reg`, and each
-/// column from the register `stored_columns` gives, which holds its stored
-/// value, after ENCODE. A custom-type column that `is_read` names is DECODEd
-/// into a new register first, so that expressions see the value a SELECT
-/// reads. `emit` gets each column's name and stored register.
+/// Runs `emit` with the resolver reading the columns of a row of `table`,
+/// which `target` scans, from registers instead of a cursor: the rowid from
+/// `rowid_reg`, and each column from the register `stored_columns` gives,
+/// which holds its stored value, after ENCODE. `stored_columns` gives every
+/// column of the table, in order. A custom-type column in `read_columns` is
+/// DECODEd into a new register first, so that expressions see the value a
+/// SELECT reads. `emit` gets each column's name and stored register.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn with_columns_in_registers<'a>(
     program: &mut ProgramBuilder,
@@ -2533,93 +2441,59 @@ pub(crate) fn with_columns_in_registers<'a>(
     table: &BTreeTable,
     rowid_reg: usize,
     stored_columns: impl Iterator<Item = (&'a Column, usize)>,
-    referenced_tables: Option<&TableReferences>,
-    is_read: impl Fn(&str) -> bool,
+    target: &JoinedTable,
+    read_columns: &ColumnUsedMask,
     emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver, &[(&'a str, usize)]) -> Result<()>,
 ) -> Result<()> {
-    let table_name = table.name.to_ascii_lowercase();
     let mut stored_column_mappings = Vec::new();
     // An expression sees the values a SELECT reads, so it reads a custom-type
     // column after DECODE, as `ceil(n)` on a numeric must compute from 4.50,
     // not from the stored blob. Only the columns it reads are decoded.
     let mut column_mappings = Vec::new();
-    for (column, stored_reg) in stored_columns {
+    for (idx, (column, stored_reg)) in stored_columns.enumerate() {
+        turso_assert!(column.name == target.columns()[idx].name);
         let Some(col_name) = column.name.as_deref() else {
             continue;
         };
         stored_column_mappings.push((col_name, stored_reg));
-        let register =
-            if resolver.schema().column_has_decode(column, table.is_strict) && is_read(col_name) {
-                let decoded_reg = program.alloc_register();
-                emit_user_facing_column_value(
-                    program,
-                    stored_reg,
-                    decoded_reg,
-                    column,
-                    table.is_strict,
-                    resolver,
-                )?;
-                decoded_reg
-            } else {
-                stored_reg
-            };
-        column_mappings.push((col_name, register));
+        let register = if resolver.schema().column_has_decode(column, table.is_strict)
+            && read_columns.get(idx)
+        {
+            let decoded_reg = program.alloc_register();
+            emit_column_expression_form(
+                program,
+                stored_reg,
+                decoded_reg,
+                column,
+                table.is_strict,
+                resolver,
+            )?;
+            decoded_reg
+        } else {
+            stored_reg
+        };
+        column_mappings.push((idx, column.is_rowid_alias(), register));
     }
     let initial_cache_size = resolver.expr_to_reg_cache.len();
-    let joined_table = referenced_tables.and_then(|tables| tables.joined_tables().first());
-
-    // Map rowid aliases to the actual rowid register.
-    // We cache both unqualified (Expr::Id) and qualified (Expr::Qualified) forms
-    // so that CHECK expressions like `CHECK(rowid > 0)` and `CHECK(t.rowid > 0)` both resolve.
-    for rowid_name in ROWID_STRS {
-        let rowid_expr = ast::Expr::Id(ast::Name::exact(rowid_name.to_string()));
-        resolver.cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg, false);
-        let qualified_expr = ast::Expr::Qualified(
-            ast::Name::exact(table_name.to_string()),
-            ast::Name::exact(rowid_name.to_string()),
-        );
-        resolver.cache_expr_reg(Cow::Owned(qualified_expr), rowid_reg, false);
-    }
-
-    // Map each column to its register (both unqualified and qualified forms).
-    for (col_name, register) in column_mappings.iter().copied() {
-        let column_expr = ast::Expr::Id(ast::Name::exact(col_name.to_string()));
-        resolver.cache_expr_reg(Cow::Owned(column_expr), register, false);
-        let qualified_expr = ast::Expr::Qualified(
-            ast::Name::exact(table_name.to_string()),
-            ast::Name::exact(col_name.to_string()),
-        );
-        resolver.cache_expr_reg(Cow::Owned(qualified_expr), register, false);
-    }
-
-    if let Some(joined_table) = joined_table {
+    resolver.cache_expr_reg(
+        Cow::Owned(ast::Expr::RowId {
+            database: None,
+            table: target.internal_id,
+        }),
+        rowid_reg,
+        false,
+    );
+    for (column, is_rowid_alias, register) in column_mappings {
         resolver.cache_expr_reg(
-            Cow::Owned(ast::Expr::RowId {
+            Cow::Owned(ast::Expr::Column {
                 database: None,
-                table: joined_table.internal_id,
+                table: target.internal_id,
+                column,
+                is_rowid_alias,
             }),
-            rowid_reg,
+            register,
             false,
         );
-
-        for (col_name, register) in column_mappings.iter().copied() {
-            if let Some((idx, col)) = joined_table.columns().iter().enumerate().find(|(_, c)| {
-                c.name
-                    .as_ref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
-            }) {
-                resolver.cache_expr_reg(
-                    Cow::Owned(ast::Expr::Column {
-                        database: None,
-                        table: joined_table.internal_id,
-                        column: idx,
-                        is_rowid_alias: col.is_rowid_alias(),
-                    }),
-                    register,
-                    false,
-                );
-            }
-        }
     }
 
     resolver.enable_expr_to_reg_cache();

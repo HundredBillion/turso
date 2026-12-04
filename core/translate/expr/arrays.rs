@@ -238,13 +238,36 @@ pub(super) fn emit_array_encode_as(
     target: ArrayEncodeTarget,
 ) -> Result<()> {
     if let Some(resolved) = resolved {
-        if resolved.has_encode_or_coerce() || resolved.is_domain() {
+        let dialect_converts_elements =
+            crate::translate::emitter::new_values::element_assignment_cast(
+                &ast::Expr::register(reg),
+                col,
+                resolver,
+            )?
+            .is_some();
+        if resolved.has_encode_or_coerce() || resolved.is_domain() || dialect_converts_elements {
             emit_array_leaf_loop(
                 program,
                 reg,
                 col.array_dimensions(),
                 ArrayInput::Text(&target),
                 |program, leaf_reg| {
+                    if let Some(converted) =
+                        crate::translate::emitter::new_values::element_assignment_cast(
+                            &ast::Expr::register(leaf_reg),
+                            col,
+                            resolver,
+                        )?
+                    {
+                        translate_expr_no_constant_opt(
+                            program,
+                            None,
+                            &converted,
+                            leaf_reg,
+                            resolver,
+                            NoConstantOptReason::RegisterReuse,
+                        )?;
+                    }
                     emit_store_value(
                         program,
                         resolved,
@@ -310,7 +333,7 @@ fn emit_element_domain_constraints(
         dst_reg: decoded_reg,
         extra_amount: 0,
     });
-    emit_decode(program, resolved, decoded_reg, resolver)?;
+    emit_expression_form(program, resolved, decoded_reg, resolver)?;
     emit_domain_cast_constraints(program, resolved, &element_type, decoded_reg, resolver)
 }
 
@@ -334,7 +357,7 @@ pub(crate) fn emit_array_decode(
         reg,
         col.array_dimensions(),
         ArrayInput::Blob,
-        |program, leaf_reg| emit_decode(program, &resolved, leaf_reg, resolver),
+        |program, leaf_reg| emit_expression_form(program, &resolved, leaf_reg, resolver),
     )
 }
 
@@ -439,7 +462,7 @@ pub(crate) fn emit_custom_type_decode_columns(
             continue;
         }
         if let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) {
-            emit_decode(program, &resolved, reg, resolver)?;
+            emit_expression_form(program, &resolved, reg, resolver)?;
         }
     }
     Ok(())

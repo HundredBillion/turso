@@ -86,6 +86,10 @@ impl Dialect for TestDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         self.statement_parse_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(sql) = sql.strip_prefix("test: ") {
@@ -191,6 +195,10 @@ impl Dialect for StrictTestDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -583,6 +591,10 @@ impl Dialect for NoFunctionsDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -650,6 +662,10 @@ impl Dialect for ShoutingUpperDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -730,6 +746,10 @@ impl Dialect for NoMinusForTextDialect {
         "no-minus-for-text"
     }
 
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
     fn parse_internal(
         &self,
         sql: &str,
@@ -753,6 +773,10 @@ impl Dialect for NoMinusForTextDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -800,9 +824,10 @@ impl Dialect for NoMinusForTextDialect {
 
     fn choose_common_type(
         &self,
-        results: &dyn Fn() -> Vec<OperandType>,
+        _construct: &str,
+        inputs: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<Option<turso_core::ast::Type>> {
-        let has_integer = results().iter().any(|result| {
+        let has_integer = inputs().iter().any(|result| {
             matches!(
                 result,
                 OperandType::Engine {
@@ -821,6 +846,7 @@ impl Dialect for NoMinusForTextDialect {
     fn choose_function(
         &self,
         name: &str,
+        _windowed: bool,
         args: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<FunctionChoice> {
         let args = args();
@@ -935,8 +961,7 @@ impl Dialect for NoMinusForTextDialect {
 
 #[test]
 fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new())
@@ -962,8 +987,7 @@ fn dialect_chooses_the_values_of_an_in_list_that_read_no_column_together() {
 
 #[test]
 fn dialect_is_told_that_an_operand_is_an_enum() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new())
@@ -985,8 +1009,7 @@ fn dialect_is_told_that_an_operand_is_an_enum() {
 
 #[test]
 fn dialect_refuses_an_operator_by_the_types_of_its_operands() {
-    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect))
-        .db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(Arc::new(NoMinusForTextDialect));
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new())
@@ -1553,6 +1576,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -1961,6 +1988,10 @@ impl Dialect for RustTypesDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
     }
@@ -2225,6 +2256,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         "catalog-test"
     }
 
+    fn requires_custom_types(&self) -> bool {
+        true
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse(sql)
     }
@@ -2246,6 +2281,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -2459,7 +2498,7 @@ fn the_catalog_gets_new_and_dropped_types_and_domains() {
         },
         namespaces: false,
     });
-    let options = OpenOptions::new(dialect).db_opts(DatabaseOpts::new().with_custom_types(true));
+    let options = OpenOptions::new(dialect);
     let db = Database::open(Arc::new(MemoryIO::new()), ":memory:", options).unwrap();
     let conn = db
         .connect(ConnectOpts::new())
@@ -2545,6 +2584,10 @@ impl Dialect for DialectThatKeepsNan {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn nan_is_a_value(&self) -> bool {
@@ -2906,6 +2949,10 @@ impl Dialect for LabelledDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {

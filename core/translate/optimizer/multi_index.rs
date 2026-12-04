@@ -17,9 +17,8 @@ use crate::translate::optimizer::access_method::{
     AccessMethod, AccessMethodParams, BranchReadMode, ChosenBtreeCandidate, ChosenInSeekCandidate,
 };
 use crate::translate::optimizer::constraints::{
-    analyze_binary_term_for_index, can_use_partial_index, partial_index_predicate_terms,
-    summarize_binary_term_for_index, table_constraints_from_where_clause, Constraint,
-    RangeConstraintRef, TableConstraints,
+    analyze_binary_term_for_index, partial_index_predicate_terms, summarize_binary_term_for_index,
+    table_constraints_from_where_clause, Constraint, RangeConstraintRef, TableConstraints,
 };
 use crate::translate::optimizer::cost::{
     estimate_cost_for_scan_or_seek, estimate_rows_per_seek, rows_per_leaf_page_for_index,
@@ -425,6 +424,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
             1.0,
             base_row_count,
             params,
+            self.resolver,
             &mut chosen,
         )?
         .then_some(&chosen);
@@ -844,7 +844,7 @@ impl<'w> MultiIndexSearch<'_, 'w> {
                 // An unproven partial index cannot be the single-index alternative
                 // that suppresses intersection planning.
                 if index.where_clause.is_some()
-                    && !can_use_partial_index(index, table_reference, where_clause)
+                    && partial_index_predicate_terms(index, table_reference, where_clause).is_none()
                 {
                     continue;
                 }
@@ -1390,6 +1390,7 @@ mod tests {
                 name: Ident::new("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["id"]),
                 unique: false,
                 ephemeral: false,
@@ -1398,6 +1399,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1537,6 +1539,7 @@ mod tests {
                 name: Ident::new("idx_item_a".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: crate::alloc::vec![IndexColumn::new(
                     "a",
                     1,
@@ -1549,6 +1552,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1653,6 +1657,7 @@ mod tests {
                 name: Ident::new("idx_item_id_kind".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["id", "kind"]),
                 unique: false,
                 ephemeral: false,
@@ -1661,6 +1666,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 
@@ -1838,6 +1844,7 @@ mod tests {
                 name: Ident::new("idx_item_id".to_string()),
                 table_name: "item".to_string(),
                 where_clause: None,
+                prefilter: None,
                 columns: IndexColumn::new_many(vec!["id"]),
                 unique: false,
                 ephemeral: false,
@@ -1846,6 +1853,7 @@ mod tests {
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             })]),
         );
 

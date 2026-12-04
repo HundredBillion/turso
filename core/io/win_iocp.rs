@@ -38,9 +38,7 @@
 //  `process_packet_from_iocp`
 
 use super::windows_lock::{
-    acquire_process_file_lock, release_shared_wal_locks_on_drop, shared_wal_lock_byte,
-    shared_wal_probe_exclusive_byte, shared_wal_try_lock_byte, shared_wal_unlock_byte,
-    stable_lock_path_for_handle, ProcessFileLockGuard, SharedWalLockState,
+    acquire_process_file_lock, stable_lock_path_for_handle, ProcessFileLockGuard, SharedWalLocks,
 };
 use crate::error::io_error;
 use crate::io::clock::{DefaultClock, MonotonicInstant, WallClockInstant};
@@ -54,7 +52,7 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -370,9 +368,11 @@ impl IO for WindowsIOCP {
             let windows_file = Arc::new(WindowsFile {
                 file_handle,
                 parent_io: self.instance.clone(),
-                path: stable_lock_path_for_handle(file_handle, Path::new(file_path)),
                 _process_lock: process_lock,
-                shared_wal_locks: Mutex::new(SharedWalLockState::default()),
+                shared_wal_locks: SharedWalLocks::new(stable_lock_path_for_handle(
+                    file_handle,
+                    Path::new(file_path),
+                )),
             });
 
             // Bind file to IOCP
@@ -720,9 +720,8 @@ impl Drop for InnerWindowsIOCP {
 pub struct WindowsFile {
     file_handle: HANDLE,
     parent_io: Arc<InnerWindowsIOCP>,
-    path: PathBuf,
     _process_lock: Option<ProcessFileLockGuard>,
-    shared_wal_locks: Mutex<SharedWalLockState>,
+    shared_wal_locks: SharedWalLocks,
 }
 
 impl WindowsFile {
@@ -1069,7 +1068,7 @@ impl File for WindowsFile {
         exclusive: bool,
         _kind: SharedWalLockKind,
     ) -> Result<()> {
-        shared_wal_lock_byte(&self.path, &self.shared_wal_locks, offset, exclusive)
+        self.shared_wal_locks.lock_byte(offset, exclusive)
     }
 
     fn shared_wal_try_lock_byte(
@@ -1078,7 +1077,7 @@ impl File for WindowsFile {
         exclusive: bool,
         _kind: SharedWalLockKind,
     ) -> Result<bool> {
-        shared_wal_try_lock_byte(&self.path, &self.shared_wal_locks, offset, exclusive)
+        self.shared_wal_locks.try_lock_byte(offset, exclusive)
     }
 
     fn shared_wal_probe_exclusive_byte(
@@ -1086,7 +1085,7 @@ impl File for WindowsFile {
         offset: u64,
         _kind: SharedWalLockKind,
     ) -> Result<bool> {
-        shared_wal_probe_exclusive_byte(&self.path, &self.shared_wal_locks, offset)
+        self.shared_wal_locks.probe_exclusive_byte(offset)
     }
 
     fn shared_wal_probe_exclusive_while_shared_byte(
@@ -1094,11 +1093,11 @@ impl File for WindowsFile {
         offset: u64,
         _kind: SharedWalLockKind,
     ) -> Result<bool> {
-        shared_wal_probe_exclusive_byte(&self.path, &self.shared_wal_locks, offset)
+        self.shared_wal_locks.probe_exclusive_byte(offset)
     }
 
     fn shared_wal_unlock_byte(&self, offset: u64, _kind: SharedWalLockKind) -> Result<()> {
-        shared_wal_unlock_byte(&self.path, &self.shared_wal_locks, offset)
+        self.shared_wal_locks.unlock_byte(offset)
     }
 
     fn shared_wal_set_len(&self, len: u64) -> Result<()> {
@@ -1203,7 +1202,7 @@ impl File for WindowsFile {
 impl Drop for WindowsFile {
     fn drop(&mut self) {
         trace!("dropping handle {:08X}", self.file_handle.addr());
-        release_shared_wal_locks_on_drop(&self.path, &self.shared_wal_locks);
+        self.shared_wal_locks.release_all();
 
         unsafe {
             CancelIoEx(self.file_handle, ptr::null());

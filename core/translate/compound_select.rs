@@ -844,9 +844,11 @@ fn create_dedupe_index(
         unique: false,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(dedupe_index.clone()));
     program.emit_insn(Insn::OpenEphemeral {
@@ -1047,9 +1049,11 @@ fn create_collection_index(
         unique: false,
         has_rowid: true, // Allow duplicates for UNION ALL
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
     program.emit_insn(Insn::OpenEphemeral {

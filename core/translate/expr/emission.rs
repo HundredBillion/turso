@@ -86,11 +86,7 @@ fn emit_current_time_function(
 ) -> Result<usize> {
     emit_function_call(
         program,
-        FuncCtx {
-            func: Func::Scalar(func),
-            arg_count: 0,
-            collation: CollationSeq::BINARY,
-        },
+        FuncCtx::new(Func::Scalar(func), 0),
         &[],
         target_register,
     )?;
@@ -126,20 +122,20 @@ pub fn emit_function_call(
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
-    resolver: &Resolver<'_>,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
+    // plan_subqueries_from_returning bound the names, so they are not bound
+    // here again.
+    crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
+        |rc| match rc {
+            ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+            ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+        },
+    ));
 
     for rc in returning.iter_mut() {
         match rc {
             ast::ResultColumn::Expr(expr, alias) => {
-                bind_and_rewrite_expr(
-                    expr,
-                    Some(table_references),
-                    &BindScope::default(),
-                    resolver,
-                )?;
-
                 let vec_size = expr_vector_size(expr)?;
                 if vec_size != 1 {
                     crate::bail_parse_error!(
@@ -199,7 +195,7 @@ pub fn process_returning_clause(
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
+                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -417,16 +413,12 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
         false,
     );
     for (i, column) in table.columns().iter().enumerate() {
-        let raw_reg = if column.is_rowid_alias() {
-            rowid_reg
-        } else {
-            reg_columns_start + layout.to_reg_offset(i)
-        };
+        let raw_reg = layout.column_register(reg_columns_start, rowid_reg, i, column);
         // The write registers hold stored (encoded) values. Produce the
         // user-facing value in a fresh register so RETURNING shows decoded
         // results — this is a no-op for regular columns.
         let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
+        emit_column_expression_form(
             program,
             raw_reg,
             decoded_reg,
