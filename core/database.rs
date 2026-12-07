@@ -1328,15 +1328,10 @@ impl Database {
     }
 
     fn validate_registered_open(db: &Database, options: &OpenOptions) -> Result<()> {
-        let encrypted = !matches!(db.encryption_cipher(), CipherMode::None);
-        if encrypted && options.encryption.is_none() {
-            return Err(LimboError::InvalidArgument(
-                "Database is encrypted but no encryption options provided".into(),
-            ));
-        }
         db.validate_encryption_options(options.encryption.as_ref())?;
         db.validate_page_codec(options.page_codec.as_deref())?;
         Self::check_registry_dialect(db, options.dialect.as_ref())?;
+        db.validate_requested_page_size(options.page_size)?;
         if options.durable_storage.is_some() && db.durable_storage.is_none() {
             return Err(LimboError::InvalidArgument(
                 "database already open without custom durable storage; close the existing instance before reopening with a custom DurableStorage".into(),
@@ -3309,6 +3304,7 @@ impl Database {
 
     /// Build the `Connection` object. Does not touch the database: the
     /// ANALYZE stats refresh is the caller's job, blocking or not.
+    #[expect(clippy::too_many_arguments)]
     fn new_connection(
         self: &Arc<Database>,
         role: RoleId,

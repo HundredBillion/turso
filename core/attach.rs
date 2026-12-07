@@ -496,12 +496,13 @@ impl Connection {
                     } else {
                         self.db.open_flags
                     };
-                    let (db, encryption_opts, readonly) = Self::from_uri_attached(
+                    let (db, encryption_key, readonly) = Self::from_uri_attached(
                         path,
                         db_opts,
                         main_db_flags,
                         io,
                         self.db.dialect(),
+                        self.get_page_size(),
                     )?;
                     let attached_is_fresh = !db.initialized();
                     if !is_memory_db {
@@ -512,12 +513,6 @@ impl Connection {
                         &db,
                         attached_is_fresh,
                     )?;
-
-                    let encryption_key = if let Some(ref enc) = encryption_opts {
-                        Some(EncryptionKey::from_hex_string(&enc.hexkey)?)
-                    } else {
-                        None
-                    };
 
                     *state = AttachDatabaseState::Init(Box::new(AttachDatabaseInitState {
                         alias: alias.to_string(),

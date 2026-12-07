@@ -338,13 +338,17 @@ pub(crate) fn open_vacuum_temp_db(
                 )
                 .page_codec(codec.clone()),
         )?,
-        None => Database::open_file_with_flags(
+        None => Database::open(
             source_db.storage_io(),
             &path,
-            OpenFlags::Create,
-            vacuum_target_opts_from_source(source_db),
-            encryption_opts,
-            source_db.dialect(),
+            crate::OpenOptions::new(source_db.dialect())
+                .flags(OpenFlags::Create)
+                .db_opts(vacuum_target_opts_from_source(source_db))
+                .encryption(encryption_opts)
+                .page_size(
+                    crate::storage::sqlite3_ondisk::PageSize::new(page_size)
+                        .expect("valid vacuum page size"),
+                ),
         )?,
     };
     let conn = match page_codec {

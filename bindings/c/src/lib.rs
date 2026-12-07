@@ -375,6 +375,21 @@ unsafe extern "C" fn scalar_ctx_destructor(context: usize) {
     drop(Box::from_raw(context as *mut ScalarBridge));
 }
 
+/// Copies the arguments of a call into the values that the
+/// `sqlite3_value_*` functions of a C callback read.
+unsafe fn sqlite3_args(argc: i32, argv: *const ExtValue) -> Vec<sqlite3_value> {
+    (0..argc as usize)
+        .map(|i| sqlite3_value::new(Value::from_ffi_ref(&*argv.add(i)).unwrap_or(Value::Null)))
+        .collect()
+}
+
+/// The `argv` array that a C callback gets for `args`.
+fn sqlite3_arg_ptrs(args: &mut [sqlite3_value]) -> Vec<*mut ffi::c_void> {
+    args.iter_mut()
+        .map(|arg| arg as *mut sqlite3_value as *mut ffi::c_void)
+        .collect()
+}
+
 unsafe extern "C" fn scalar_trampoline(
     context: usize,
     argc: i32,
@@ -383,9 +398,8 @@ unsafe extern "C" fn scalar_trampoline(
     _value_destructor: Option<turso_ext::ValueDestructor>,
 ) -> ExtValue {
     let bridge = &*(context as *const ScalarBridge);
-    let mut arg_ptrs: Vec<*mut ffi::c_void> = (0..argc as usize)
-        .map(|i| argv.add(i) as *mut ffi::c_void)
-        .collect();
+    let mut args = sqlite3_args(argc, argv);
+    let mut arg_ptrs = sqlite3_arg_ptrs(&mut args);
     let mut ctx = SqliteContext {
         result: ExtValue::null(),
         p_app: bridge.user_data.context,
@@ -3259,9 +3273,8 @@ unsafe extern "C" fn agg_step(
     argv: *const ExtValue,
 ) -> ExtValue {
     let bridge = &*(context as *const AggBridge);
-    let mut arg_ptrs: Vec<*mut ffi::c_void> = (0..argc as usize)
-        .map(|i| argv.add(i) as *mut ffi::c_void)
-        .collect();
+    let mut args = sqlite3_args(argc, argv);
+    let mut arg_ptrs = sqlite3_arg_ptrs(&mut args);
     let mut sctx = SqliteContext {
         result: ExtValue::null(),
         p_app: bridge.user_data.context,

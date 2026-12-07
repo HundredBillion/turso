@@ -4924,8 +4924,10 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
         let connect = || {
-            db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
-                .unwrap()
+            db.connect(turso_core::ConnectOpts::new(
+                turso_core::SessionRole::Superuser,
+            ))
+            .unwrap()
         };
 
         let pull_conn = connect();
