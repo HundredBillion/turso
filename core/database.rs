@@ -977,12 +977,10 @@ impl<A: alloc::ConcurrentAllocator, F: alloc::ConcurrentAllocator> Drop for Data
 
 #[derive(Default)]
 struct WriterReadiness {
-    ready: bool,
     legacy: bool,
     orphan_wal: bool,
     retained_wal_files: Vec<Arc<dyn crate::io::File>>,
     storage: Option<Arc<ReadonlyStorage>>,
-    activation_failed: bool,
 }
 
 const CUSTOM_TYPES_REMOVED: &str =
@@ -1073,10 +1071,7 @@ impl Database {
             readonly_bootstrap: flags.contains(OpenFlags::ReadOnly),
             writer_active: AtomicBool::new(!flags.contains(OpenFlags::ReadOnly)),
             storage_activation_failed: AtomicBool::new(false),
-            writer_readiness: Mutex::new(WriterReadiness {
-                ready: !flags.contains(OpenFlags::ReadOnly),
-                ..WriterReadiness::default()
-            }),
+            writer_readiness: Mutex::new(WriterReadiness::default()),
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
@@ -2101,10 +2096,7 @@ impl Database {
 
     pub(crate) fn check_storage_health(&self) -> Result<()> {
         if self.storage_activation_failed.load(Ordering::Acquire) {
-            return Err(LimboError::InvalidArgument(
-                "writer activation failed after changing storage; close all handles and reopen"
-                    .into(),
-            ));
+            return Err(readonly::poisoned_storage());
         }
         Ok(())
     }
@@ -2148,34 +2140,31 @@ impl Database {
             return Ok(());
         }
         let mut readiness = self.writer_readiness.lock();
-        let result = self.activate_writer(&mut readiness);
-        if result.is_err() && readiness.activation_failed {
+        // Another connection may have activated the writer or failed while this one waited.
+        if self.writer_is_active() {
+            return Ok(());
+        }
+        self.check_storage_health()?;
+        let mut mutating = false;
+        let result = self.activate_writer(&mut readiness, &mut mutating);
+        if result.is_err() && mutating {
             self.storage_activation_failed
                 .store(true, Ordering::Release);
         }
         result
     }
 
-    fn activate_writer(&self, readiness: &mut WriterReadiness) -> Result<()> {
-        if readiness.ready {
-            return Ok(());
-        }
-        if readiness.activation_failed {
-            return Err(LimboError::InvalidArgument(
-                "writer activation failed after changing storage; close all handles and reopen"
-                    .into(),
-            ));
-        }
-        if self.opts.enable_multiprocess_wal
-            || self.page_codec_id.is_some()
-            || self.durable_storage.is_some()
-            || !matches!(self.encryption_cipher(), CipherMode::None)
-        {
-            return Err(LimboError::InvalidArgument(
-                "readonly storage activation requires unencrypted default storage".into(),
-            ));
-        }
+    /// Sets `mutating` before the first change to storage. After that point a failure
+    /// leaves the storage in an unknown state.
+    fn activate_writer(&self, readiness: &mut WriterReadiness, mutating: &mut bool) -> Result<()> {
         let storage = readiness.storage.clone().ok_or(LimboError::ReadOnly)?;
+        turso_assert!(
+            !self.opts.enable_multiprocess_wal
+                && self.page_codec_id.is_none()
+                && self.durable_storage.is_none()
+                && matches!(self.encryption_cipher(), CipherMode::None),
+            "readonly storage exists only for unencrypted default storage"
+        );
         storage.check_health()?;
         debug_assert!(!storage.is_active());
         let pager = self._init(None, None)?;
@@ -2211,7 +2200,7 @@ impl Database {
                     .copy_from_slice(original.as_slice());
                 replacement.as_mut_slice()[18] = RawVersion::from(Version::Wal).0;
                 replacement.as_mut_slice()[19] = RawVersion::from(Version::Wal).0;
-                readiness.activation_failed = true;
+                *mutating = true;
                 writer.mark_mutating();
                 let written = Arc::new(AtomicIsize::new(-1));
                 let expected = replacement.len();
@@ -2248,7 +2237,7 @@ impl Database {
             } else {
                 None
             };
-            readiness.activation_failed = true;
+            *mutating = true;
             writer.mark_mutating();
             if readiness.orphan_wal {
                 storage.raw_io().remove_file(&self.wal_path)?;
@@ -2276,8 +2265,6 @@ impl Database {
             shared.metadata.enabled.store(true, Ordering::Release);
             writer.commit();
             readiness.legacy = false;
-            readiness.activation_failed = false;
-            readiness.ready = true;
             self.writer_active.store(true, Ordering::Release);
             Ok(())
         })();

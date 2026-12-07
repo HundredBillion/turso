@@ -876,7 +876,7 @@ fn changed_storage() -> LimboError {
     LimboError::InvalidArgument("database storage changed while open read-only; close all handles and reopen before writing".into())
 }
 
-fn poisoned_storage() -> LimboError {
+pub(super) fn poisoned_storage() -> LimboError {
     LimboError::InvalidArgument(
         "writer activation failed after changing storage; close all handles and reopen".into(),
     )
