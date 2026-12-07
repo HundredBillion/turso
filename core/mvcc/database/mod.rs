@@ -6481,40 +6481,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// It takes the key by reference, and makes a `RowID` only for a copy of the row: a
     /// cursor calls it for each MvStore entry that it passes.
-    fn find_last_visible_index_version(
-        &self,
-        snapshot: MvccReadSnapshot,
-        index_id: MVTableId,
-        row: IndexRowEntry<'_, A>,
-    ) -> Option<(RowID, RowVersions<A>)> {
-        let versions_arc = row.value();
-        {
-            let versions = versions_arc.read();
-            self.find_visible_version(snapshot, &versions)
-                .expect("transaction should exist while its cursor is active")?;
-        }
-        let row_id = RowID::new(index_id, RowKey::Record(row.key().clone()));
-        Some((row_id, versions_arc.clone()))
-    }
-
-    fn find_next_visible_index_row<'a, I>(
-        &self,
-        snapshot: MvccReadSnapshot,
-        index_id: MVTableId,
-        mut rows: I,
-    ) -> Option<(RowID, RowVersions<A>)>
-    where
-        I: Iterator<Item = IndexRowEntry<'a, A>>,
-    {
-        loop {
-            let row = rows.next()?;
-            if let Some(visible_row) = self.find_last_visible_index_version(snapshot, index_id, row)
-            {
-                return Some(visible_row);
-            }
-        }
-    }
-
     pub(crate) fn cursor_view_of_chain(
         &self,
         snapshot: MvccReadSnapshot,
@@ -9339,97 +9305,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             );
             return true;
         }
-    }
-
-    pub fn get_last_table_rowid(
-        &self,
-        table_id: MVTableId,
-        table_iterator: &mut Option<MvccIterator<'static, RowID, A>>,
-        tx_id: TxID,
-    ) -> Option<RowKey> {
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .expect("transaction should exist in txs map");
-        let tx = tx.value();
-        let max_rowid = RowID {
-            table_id,
-            row_id: RowKey::Int(i64::MAX),
-        };
-        let range = create_seek_range(Bound::Included(max_rowid), IterationDirection::Backwards);
-        let iter_box = Box::new(self.rows.range(range).rev());
-        *table_iterator = Some(static_iterator_hack!(iter_box, RowID, A));
-        let iter = table_iterator
-            .as_mut()
-            .expect("table_iterator was assigned above");
-        loop {
-            let entry = iter.next()?;
-            // Rowid is not part of the table, therefore we already reached the end of the table.
-            // NOTE: Shouldn't range already prevent this?
-            tracing::trace!(
-                "get_last_table_rowid: entry.key().table_id={}, table_id={}, row_id={}",
-                entry.key().table_id,
-                table_id,
-                entry.key().row_id
-            );
-            if entry.key().table_id != table_id {
-                tracing::trace!("get_last_table_rowid: reached end of table");
-                return None;
-            }
-            if let Some(_visible_row) =
-                self.find_last_visible_version(MvccReadSnapshot::from(tx), &entry, false)
-            {
-                tracing::trace!(
-                    "get_last_table_rowid: found visible row: {:?}",
-                    _visible_row
-                );
-                // There is a visible version for this rowid, so we return it
-                return Some(RowKey::Int(match &entry.key().row_id {
-                    RowKey::Int(i) => *i,
-                    _ => panic!("Expected RowKey::Int for table rowid"),
-                }));
-            }
-        }
-    }
-
-    pub fn get_last_table_rowid_without_visibility_check(
-        &self,
-        table_id: MVTableId,
-    ) -> Option<RowKey> {
-        let max_rowid = RowID {
-            table_id,
-            row_id: RowKey::Int(i64::MAX),
-        };
-        let range = create_seek_range(Bound::Included(max_rowid), IterationDirection::Backwards);
-        let mut range = self.rows.range(range).rev();
-        let entry = range.next()?;
-        if entry.key().table_id != table_id {
-            return None;
-        }
-        Some(entry.key().row_id.clone())
-    }
-
-    pub fn get_last_index_rowid(
-        &self,
-        index_id: MVTableId,
-        tx_id: TxID,
-        index_iterator: &mut Option<MvccIterator<'static, Arc<SortableIndexKey>, A>>,
-    ) -> Result<Option<RowKey>> {
-        let index = self.get_or_create_index_rows(index_id)?;
-        let index = index.value();
-        let iter_box = Box::new(index.iter().rev());
-        *index_iterator = Some(static_iterator_hack!(iter_box, Arc<SortableIndexKey>, A));
-        let iter = index_iterator
-            .as_mut()
-            .expect("index_iterator was assigned above");
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .expect("transaction should exist in txs map");
-        let snapshot = MvccReadSnapshot::from(tx.value());
-        Ok(self
-            .find_next_visible_index_row(snapshot, index_id, iter)
-            .map(|(row, _versions)| row.row_id))
     }
 
     pub(crate) fn replace_readonly_log_file(&self, file: Arc<dyn File>) -> Result<Arc<dyn File>> {
