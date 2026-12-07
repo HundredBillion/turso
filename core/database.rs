@@ -1682,7 +1682,6 @@ impl Database {
                             tracing::debug!("took database {path:?} from the registry");
 
                             Self::validate_registered_open(&db, options)?;
-                            db.validate_requested_page_size(options.page_size)?;
                             return Ok(IOResult::Done(db));
                         }
                         // Weak ref expired — treat as absent, fall through to insert Opening.

@@ -94,23 +94,35 @@ impl FileId {
 /// Return the OS-level file identity for a path.
 #[cfg(unix)]
 pub fn get_file_id(path: &str) -> Result<FileId, std::io::Error> {
+    Ok(metadata_file_id(&std::fs::metadata(path)?))
+}
+
+#[cfg(unix)]
+pub(crate) fn metadata_file_id(m: &std::fs::Metadata) -> FileId {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)?;
-    Ok(FileId {
+    FileId {
         dev: m.dev(),
         ino: m.ino(),
-    })
+    }
 }
 
 #[cfg(windows)]
 pub fn get_file_id(path: &str) -> Result<FileId, std::io::Error> {
     use std::os::windows::io::AsRawHandle;
+    let file = std::fs::File::open(path)?;
+    handle_file_id(file.as_raw_handle() as _)
+}
+
+/// The caller keeps `handle` open while this function runs.
+#[cfg(windows)]
+pub(crate) fn handle_file_id(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<FileId, std::io::Error> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let file = std::fs::File::open(path)?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ret = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    let ret = unsafe { GetFileInformationByHandle(handle, &mut info) };
     if ret == 0 {
         return Err(std::io::Error::last_os_error());
     }

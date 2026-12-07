@@ -1638,12 +1638,6 @@ impl Connection {
                 .with_encryption_key(key)
                 .with_readonly(flags.contains(OpenFlags::ReadOnly)),
         )?;
-        if let Some(cipher) = opts.cipher {
-            let _ = conn.pragma_update("cipher", format!("'{cipher}'"));
-        }
-        if let Some(hexkey) = opts.hexkey {
-            let _ = conn.pragma_update("hexkey", format!("'{hexkey}'"));
-        }
         Ok((io, conn))
     }
 
@@ -5584,13 +5578,13 @@ mod shuttle_encryption_tests {
                 race(
                     move || first_db
                         .connect(
-                            ConnectOpts::new(SessionRole::Superuser)
+                            ConnectOpts::new(crate::SessionRole::Superuser)
                                 .with_encryption_key(Some(key(1)))
                         )
                         .is_ok(),
                     move || second_db
                         .connect(
-                            ConnectOpts::new(SessionRole::Superuser)
+                            ConnectOpts::new(crate::SessionRole::Superuser)
                                 .with_encryption_key(Some(key(2)))
                         )
                         .is_ok()
@@ -5619,7 +5613,7 @@ mod shuttle_encryption_tests {
                     },
                     move || observer
                         .connect(
-                            ConnectOpts::new(SessionRole::Superuser)
+                            ConnectOpts::new(crate::SessionRole::Superuser)
                                 .with_encryption_key(Some(key(2)))
                         )
                         .is_ok()
@@ -5646,10 +5640,14 @@ mod shuttle_encryption_tests {
         )
         .unwrap();
         let first = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(1))))
+            .connect(
+                ConnectOpts::new(crate::SessionRole::Superuser).with_encryption_key(Some(key(1))),
+            )
             .unwrap();
         let second = db
-            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(1))))
+            .connect(
+                ConnectOpts::new(crate::SessionRole::Superuser).with_encryption_key(Some(key(1))),
+            )
             .unwrap();
         (db, first, second)
     }
@@ -5670,16 +5668,18 @@ mod shuttle_encryption_tests {
     fn assert_single_binding(db: &Arc<Database>, cipher: CipherMode, winner: u8) {
         let valid = db
             .connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(winner))),
+                ConnectOpts::new(crate::SessionRole::Superuser)
+                    .with_encryption_key(Some(key(winner))),
             )
             .unwrap();
         assert_eq!(valid.get_encryption_cipher_mode(), Some(cipher));
         assert!(db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .connect(ConnectOpts::new(crate::SessionRole::Superuser))
             .is_err());
         assert!(db
             .connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(3 - winner)))
+                ConnectOpts::new(crate::SessionRole::Superuser)
+                    .with_encryption_key(Some(key(3 - winner)))
             )
             .is_err());
     }
