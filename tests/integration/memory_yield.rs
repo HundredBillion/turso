@@ -101,7 +101,7 @@ fn engine_yields_and_round_trips() {
     let db =
         Database::open_file(io.clone(), "memory_yield_test.db", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Step statements manually so we can observe the cooperative-yield path.
@@ -155,7 +155,7 @@ fn journal_mode_mvcc_bootstrap_yields_without_internal_step() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut stmt = conn.prepare("PRAGMA journal_mode = 'mvcc'").unwrap();
 
@@ -202,7 +202,7 @@ fn fresh_mvcc_attach_yields_without_internal_step() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let run = |sql: &str| {
@@ -246,7 +246,7 @@ fn pager_allocate_and_free_yield_for_header_reads_without_internal_step() {
     let db =
         Database::open_file(io.clone(), "pager_header_yield.db", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(x)").unwrap();
 
@@ -281,7 +281,7 @@ fn overflow_delete_yields_for_header_validation_without_internal_step() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(x BLOB)").unwrap();
     conn.execute("INSERT INTO t VALUES (zeroblob(20000))")
@@ -344,7 +344,7 @@ fn wasm_opfs_cache_spill_insert_hang() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Drive one statement to completion exactly like the WASM/OPFS JS

@@ -220,7 +220,7 @@ fn test_wal_1_writer_1_reader() -> Result<()> {
 
     {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         match conn.query("CREATE TABLE t (id)")? {
             Some(ref mut rows) => {
@@ -236,7 +236,7 @@ fn test_wal_1_writer_1_reader() -> Result<()> {
     let tmp_db_w = db.clone();
     let writer_thread = std::thread::spawn(move || {
         let conn = tmp_db_w
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         for i in 0..ROWS_WRITE {
             conn.execute(format!("INSERT INTO t values({i})").as_str())
@@ -248,7 +248,7 @@ fn test_wal_1_writer_1_reader() -> Result<()> {
     let rows_ = rows.clone();
     let reader_thread = std::thread::spawn(move || {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         loop {
             let rows = *rows_.lock().unwrap();
@@ -324,7 +324,7 @@ fn test_wal_read_lock_released_on_conn_drop() {
 
     // Setup: create table and insert data so WAL has content
     let setup_conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     setup_conn
         .execute("CREATE TABLE t (id integer primary key)")
@@ -332,10 +332,10 @@ fn test_wal_read_lock_released_on_conn_drop() {
     setup_conn.execute("INSERT INTO t VALUES (1)").unwrap();
 
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // conn1 starts a read transaction and panics while holding the read lock
@@ -378,7 +378,7 @@ fn test_deferred_transaction_first_write_retries_stale_snapshot() {
     let writer_db = db.clone();
     let writer = std::thread::spawn(move || {
         let conn = writer_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         while !writer_stop.load(Ordering::Relaxed) {
             match conn.execute("INSERT INTO t(source) VALUES ('writer')") {
@@ -416,10 +416,10 @@ fn test_wal_write_lock_released_on_conn_drop() {
     let db = tmp_db.limbo_database();
 
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let join_result = std::thread::spawn(move || {

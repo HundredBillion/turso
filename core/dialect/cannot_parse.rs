@@ -6,7 +6,7 @@
 
 use crate::ast;
 use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
-use crate::schema::ForeignKeyTargetProblem;
+use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 use std::ops::Range;
@@ -14,6 +14,14 @@ use std::ops::Range;
 pub(crate) struct DialectThatCannotParse;
 
 impl Dialect for DialectThatCannotParse {
+    fn type_of(
+        &self,
+        expr: &crate::ast::Expr,
+        typer: &crate::dialect::ExprTyper,
+    ) -> crate::dialect::ExprType {
+        crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "cannot-parse"
     }
@@ -52,6 +60,19 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_capture_data_changes(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_type(
+        &self,
+        _column: &str,
+        _type_def: &TypeDef,
+        _array_dimensions: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_domain_base_type(&self, _type_def: &TypeDef) -> Result<()> {
         Ok(())
     }
 

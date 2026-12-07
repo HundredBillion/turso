@@ -75,8 +75,10 @@ pub fn plan_update(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> crate::Result<Plan> {
-    let plan = prepare_and_optimize_update_plan(program, resolver, body, connection, false, None)?;
+    let plan =
+        prepare_and_optimize_update_plan(program, resolver, body, connection, false, None, root)?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
     };
@@ -84,6 +86,10 @@ pub fn plan_update(
 
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
+    // Each index to update adds about fifteen instructions: the delete of
+    // its old key and the insert of its new key. Make room for them at once,
+    // so that the instructions are not copied at each doubling of the Vec.
+    program.reserve_insns(15 * update_plan.indexes_to_update.len());
     Ok(plan)
 }
 
@@ -170,6 +176,7 @@ pub fn translate_update_for_schema_change(
         connection,
         true,
         Some(ddl_query),
+        &BindScope::default(),
     )?;
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
@@ -184,6 +191,7 @@ fn prepare_and_optimize_update_plan(
     connection: &Arc<crate::Connection>,
     is_internal_schema_change: bool,
     ddl_query_for_cdc_update: Option<&str>,
+    root: &BindScope,
 ) -> crate::Result<Plan> {
     let cte_scope = body
         .with
@@ -192,7 +200,7 @@ fn prepare_and_optimize_update_plan(
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
-        ..BindScope::default()
+        ..*root
     };
     let mut update_plan = prepare_update_plan(
         program,
@@ -692,7 +700,7 @@ fn apply_update_policies(
 /// the target. It reads the FROM tables joined with the target, and it writes
 /// each row to a scratch table. Each SET value then reads its column of the
 /// scratch table.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_update_from_select(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

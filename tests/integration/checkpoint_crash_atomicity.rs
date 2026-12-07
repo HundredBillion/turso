@@ -65,7 +65,7 @@ fn run_checkpoint_crash_scenario(sync_pragma: &str) -> anyhow::Result<()> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     // S0: a multi-page table, fully checkpointed and durable.
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
@@ -117,7 +117,7 @@ fn run_checkpoint_crash_scenario(sync_pragma: &str) -> anyhow::Result<()> {
         db_path.to_str().unwrap(),
         Arc::new(SqliteDialect),
     )?;
-    let recovered = recovered_db.connect(ConnectOpts::new())?;
+    let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     let integrity = query_rows(&recovered, "PRAGMA integrity_check")?;
     assert_eq!(
@@ -180,7 +180,7 @@ fn full_commit_right_after_truncate_checkpoint_survives_power_loss() -> anyhow::
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("PRAGMA synchronous=FULL")?;
     conn.execute("CREATE TABLE t(x)")?;
     conn.execute("INSERT INTO t VALUES (1)")?;
@@ -216,7 +216,7 @@ fn mvcc_full_commits_survive_power_loss_after_last_connection_closes() -> anyhow
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("PRAGMA journal_mode = 'mvcc'")?;
     conn.execute("PRAGMA synchronous=FULL")?;
     conn.execute("CREATE TABLE t(x)")?;
@@ -258,12 +258,12 @@ fn mvcc_raw_wal_frames_survive_power_loss_after_last_connection_closes() -> anyh
         )
     };
     let source_db = open(source_path)?;
-    let source = source_db.connect(ConnectOpts::new())?;
+    let source = source_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     source.execute("CREATE TABLE t(x)")?;
     source.execute("INSERT INTO t VALUES (1), (2)")?;
 
     let target_db = open(target_path)?;
-    let target = target_db.connect(ConnectOpts::new())?;
+    let target = target_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     target.execute("PRAGMA journal_mode = 'mvcc'")?;
     target.execute("PRAGMA synchronous=NORMAL")?;
     let mut frame = vec![0; 24 + 4096];
@@ -304,7 +304,7 @@ fn savepoint_spill_crash_image_matches_sqlite_recovery() -> anyhow::Result<()> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("PRAGMA synchronous=FULL")?;
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)")?;
     conn.execute("CREATE INDEX t_anchor_idx ON t(id, v)")?;
@@ -402,7 +402,7 @@ fn first_full_commit_on_fresh_database_fsyncs_the_wal() -> anyhow::Result<()> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("PRAGMA synchronous=FULL")?;
     conn.execute("CREATE TABLE t(x)")?;
 

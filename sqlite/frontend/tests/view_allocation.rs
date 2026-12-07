@@ -65,7 +65,7 @@ fn view_column_allocation_failure_returns_out_of_memory() {
 
     let db = Database::open(io.clone(), path.to_str().unwrap(), options.clone()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut stmt = conn.prepare("SELECT * FROM v").unwrap();
     assert_eq!(stmt.get_column_name(0), "second");
@@ -111,7 +111,7 @@ fn view_column_allocation_failure_returns_out_of_memory() {
 
     let db = Database::open(io, path.to_str().unwrap(), options).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut stmt = conn.prepare("SELECT * FROM mv").unwrap();
     assert_eq!(

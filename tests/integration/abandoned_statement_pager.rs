@@ -22,7 +22,7 @@ use turso_sqlite::SqliteDialect;
 fn open_conn(io: Arc<MemoryYieldIO>, path: &str) -> Arc<Connection> {
     Database::open_file(io, path, Arc::new(SqliteDialect))
         .unwrap()
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -609,7 +609,7 @@ fn test_fail_commit_abandoned_at_each_io() {
                 conn.execute("INSERT INTO t VALUES (3, 3)").unwrap();
                 let other = conn
                     .db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap();
                 other.execute("INSERT INTO t VALUES (4, 4)").unwrap();
                 assert_eq!(integrity_check(&conn), vec!["ok"], "{context}");

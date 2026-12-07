@@ -29,15 +29,15 @@ fn connection_context_is_typed_and_isolated(tmp_db: TempDatabase) -> anyhow::Res
     let db = tmp_db.limbo_database();
     let context = Arc::new(std::sync::Mutex::new(7i64));
     let first =
-        db.connect_with_context(ConnectOpts::new(), context.clone())?;
+        db.connect_with_context(ConnectOpts::new(SessionRole::Superuser), context.clone())?;
     let first_clone = first.clone();
     let second = db.connect_with_context(
-        ConnectOpts::new(),
+        ConnectOpts::new(SessionRole::Superuser),
         Arc::new(std::sync::Mutex::new(19i64)),
     )?;
     let shared =
-        db.connect_with_context(ConnectOpts::new(), context.clone())?;
-    let plain = db.connect(ConnectOpts::new())?;
+        db.connect_with_context(ConnectOpts::new(SessionRole::Superuser), context.clone())?;
+    let plain = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     assert!(std::ptr::eq(
         context.as_ref(),
@@ -74,7 +74,7 @@ fn connection_hooks_see_statement_ends_rollbacks_and_savepoints(
     let hooks = Arc::new(RecordingHooks::default());
     let conn = tmp_db
         .limbo_database()
-        .connect_with_hooks(ConnectOpts::new(), hooks.clone())?;
+        .connect_with_hooks(ConnectOpts::new(SessionRole::Superuser), hooks.clone())?;
     assert!(std::ptr::eq(
         hooks.as_ref(),
         conn.context::<RecordingHooks>().unwrap()
@@ -149,7 +149,7 @@ fn connection_made_with_settings_and_a_context_has_that_context(
 ) -> anyhow::Result<()> {
     let db = tmp_db.limbo_database();
     let context = Arc::new(std::sync::Mutex::new(7i64));
-    let opts = ConnectOpts::new().with_encryption_key(None);
+    let opts = ConnectOpts::new(SessionRole::Superuser).with_encryption_key(None);
 
     let conn = db.connect_with_context(opts.clone(), context.clone())?;
 
@@ -173,7 +173,7 @@ fn connection_context_lives_until_the_last_connection_owner_drops(
     let weak = Arc::downgrade(&context);
     let conn = tmp_db
         .limbo_database()
-        .connect_with_context(ConnectOpts::new(), context.clone())?;
+        .connect_with_context(ConnectOpts::new(SessionRole::Superuser), context.clone())?;
     let cloned_conn = conn.clone();
     let mut statement = conn.prepare("SELECT 7")?;
 
@@ -486,7 +486,7 @@ fn boxed_scalar_context(multiplier: i64, counters: Arc<CallbackCounters>) -> usi
     })) as usize
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn register_context_scalar(
     conn: &Connection,
     name: &str,
@@ -649,7 +649,7 @@ fn boxed_aggregate_context(counters: Arc<CallbackCounters>) -> usize {
     Box::into_raw(Box::new(AggregateContext { counters })) as usize
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn register_context_aggregate(
     conn: &Connection,
     name: &str,

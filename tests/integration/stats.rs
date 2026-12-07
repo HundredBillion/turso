@@ -24,7 +24,7 @@ fn new_connections_share_schema_when_stat1_exists() {
     let mut connections = Vec::new();
     for _ in 0..5 {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         assert!(
             Arc::ptr_eq(&conn.current_schema(), &db.clone_schema()),
@@ -42,7 +42,7 @@ fn new_connections_share_schema_when_stat1_exists() {
 fn existing_connection_shares_schema_after_analyze() {
     let (_dir, db) = open_db();
     let setup = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     setup
         .execute(
@@ -54,7 +54,7 @@ fn existing_connection_shares_schema_after_analyze() {
         .unwrap();
     drop(setup);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("ANALYZE").unwrap();
     assert!(
@@ -72,7 +72,7 @@ fn analyze_after_more_rows_updates_shared_stats() {
     let (_dir, db) = open_db();
     create_table_and_analyze(&db);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute(
         "INSERT INTO t (a, b, c) VALUES ('p', 'q', 3), ('r', 's', 4), ('u', 'v', 5);
@@ -94,7 +94,7 @@ fn analyze_after_more_rows_updates_shared_stats() {
     );
     drop(shared);
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert!(Arc::ptr_eq(&conn2.current_schema(), &db.clone_schema()));
     assert_eq!(
@@ -118,10 +118,10 @@ fn private_same_version_schema_survives_analyze() {
     let (_dir, db) = open_db();
     create_table_and_analyze(&db);
     let a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let other = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let shared_before = db.clone_schema();
     a.force_reparse_schema_without_publish().unwrap();
@@ -152,7 +152,7 @@ fn private_same_version_schema_survives_analyze() {
 fn connections_share_schema_without_stat1() {
     let (_dir, db) = open_db();
     let setup = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     setup
         .execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
@@ -161,7 +161,7 @@ fn connections_share_schema_without_stat1() {
     let mut connections = Vec::new();
     for _ in 0..5 {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         assert!(
             Arc::ptr_eq(&conn.current_schema(), &db.clone_schema()),
@@ -183,7 +183,7 @@ fn reopen_loads_valid_stats_when_stat1_has_null_tbl_row() {
     {
         let db = open_db_at(path_str, DatabaseOpts::new());
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute(
             "CREATE TABLE t(a, b);
@@ -200,7 +200,7 @@ fn reopen_loads_valid_stats_when_stat1_has_null_tbl_row() {
 
     let db = open_db_at(path_str, DatabaseOpts::new());
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let schema = conn.current_schema();
     let t = schema
@@ -241,7 +241,7 @@ fn reopen_loads_valid_stats_when_stat1_has_non_text_tbl_rows() {
     {
         let db = open_db_at(path_str, DatabaseOpts::new());
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute(
             "CREATE TABLE t(a, b);
@@ -260,7 +260,7 @@ fn reopen_loads_valid_stats_when_stat1_has_non_text_tbl_rows() {
 
     let db = open_db_at(path_str, DatabaseOpts::new());
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let schema = conn.current_schema();
     let t = schema
@@ -293,7 +293,7 @@ fn reopen_coerces_non_text_stat1_columns_to_text() {
     {
         let db = open_db_at(path_str, DatabaseOpts::new());
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute(
             "CREATE TABLE \"123\"(a, b);
@@ -316,7 +316,7 @@ fn reopen_coerces_non_text_stat1_columns_to_text() {
 
     let db = open_db_at(path_str, DatabaseOpts::new());
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let schema = conn.current_schema();
 
@@ -379,7 +379,7 @@ fn reopen_unmatched_idx_sets_table_row_count() {
     {
         let db = open_db_at(path_str, DatabaseOpts::new());
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute(
             "CREATE TABLE x(a);
@@ -399,7 +399,7 @@ fn reopen_unmatched_idx_sets_table_row_count() {
 
     let db = open_db_at(path_str, DatabaseOpts::new());
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let schema = conn.current_schema();
     assert_eq!(
@@ -446,7 +446,7 @@ fn vacuum_preserves_valid_stats_when_stat1_has_null_tbl_row() {
         DatabaseOpts::new().with_vacuum(true),
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute(
         "CREATE TABLE t(a, b);
@@ -494,7 +494,7 @@ fn open_db_at(path: &str, opts: DatabaseOpts) -> Arc<Database> {
 /// connection, which is dropped on return.
 fn create_table_and_analyze(db: &Arc<Database>) {
     let setup = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     setup
         .execute(

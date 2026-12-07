@@ -2863,7 +2863,7 @@ fn test_vacuum_into_from_memory_database() -> anyhow::Result<()> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     conn.execute("CREATE TABLE t (a INTEGER, b TEXT)")?;
     conn.execute("INSERT INTO t VALUES (1, 'hello')")?;
@@ -5731,7 +5731,7 @@ fn test_plain_vacuum_encrypted_existing() -> anyhow::Result<()> {
                 }),
         )?;
         Ok(db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(turso_core::EncryptionKey::from_hex_string(HEXKEY)?)),
         )?)
     };
@@ -6513,7 +6513,7 @@ fn test_plain_vacuum_reset_during_checkpoint_io_cleans_up_checkpoint_and_vacuum_
     let path = "queued-vacuum-reset-during-checkpoint.db";
     let source_wal_path = format!("{path}-wal");
     let db = open_queued_db(io.clone(), path)?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     populate_queued_multibatch(&conn)?;
 
@@ -6559,7 +6559,7 @@ fn test_plain_vacuum_reset_during_checkpoint_io_cleans_up_checkpoint_and_vacuum_
 
     stmt.reset()?;
 
-    let reader = db.connect(ConnectOpts::new())?;
+    let reader = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     assert_eq!(scalar_i64(&reader, "SELECT COUNT(*) FROM t"), 176);
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
     let before_schema = normalized_schema_snapshot(&conn);
@@ -6628,7 +6628,7 @@ fn test_vacuum_into_busy_after_source_begin_rolls_back_source_txn() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(x)").unwrap();
     conn.execute("INSERT INTO t VALUES (1)").unwrap();
@@ -6697,7 +6697,7 @@ fn test_cleanup_vacuum_into_rolls_back_attached_only_source_txn() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute(format!(
@@ -6800,7 +6800,7 @@ fn test_in_place_vacuum_succeeds_and_releases_source_locks() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")
         .unwrap();
@@ -6847,7 +6847,7 @@ fn test_in_place_vacuum_busy_before_copyback_restores_source_txn() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)")
         .unwrap();
@@ -6900,7 +6900,7 @@ fn in_place_vacuum_with_sync_off_syncs_source_db_once_and_wal_twice() -> turso_c
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.set_sync_mode(turso_core::SyncMode::Off);
 
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
@@ -6946,7 +6946,7 @@ fn in_place_vacuum_with_sync_full_adds_pre_publish_wal_sync() -> turso_core::Res
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.set_sync_mode(turso_core::SyncMode::Off);
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
     conn.execute("INSERT INTO t VALUES (1, 'x')")?;
@@ -6988,7 +6988,7 @@ fn vacuum_into_passes_on_yields_of_its_nested_statements() -> turso_core::Result
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT)")?;
     conn.execute("CREATE INDEX idx_t_payload ON t(payload)")?;
     for id in 1..=8 {
@@ -7038,7 +7038,7 @@ fn vacuum_target_build_cleanup_clears_target_connection_state() -> turso_core::R
         None,
         Arc::new(SqliteDialect),
     )?;
-    let target_conn = target_db.connect(ConnectOpts::new())?;
+    let target_conn = target_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     target_conn.execute("CREATE TABLE seed(x)")?;
 
     let helper_stmt = target_conn.prepare_internal("SELECT 1")?;

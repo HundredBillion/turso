@@ -595,7 +595,7 @@ impl MvccTestDb {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mvcc_store = db.get_mv_store().clone().unwrap();
         Self {
@@ -799,7 +799,7 @@ impl MvccTestDbNoConn {
 
     pub fn connect(&self) -> Arc<Connection> {
         self.get_db()
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
     }
 
@@ -863,6 +863,7 @@ fn test_checkpoint_snapshot_ts_clamps_below_inflight_preparing() {
 use crate::mvcc::cursor::MvccLazyCursor;
 use crate::mvcc::database::{MvStore, Row, RowID};
 use crate::schema::IndexColumn;
+use crate::security::roles::SessionRole;
 use crate::types::Text;
 use crate::Database;
 use crate::MemoryIO;
@@ -1849,7 +1850,7 @@ fn test_commit_dep_threaded_abort_cascades() {
     let db_arc = db.get_db();
     let reader_handle = std::thread::spawn(move || {
         let reader_conn = db_arc
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mvcc_store = db_arc.get_mv_store().clone().unwrap();
         let reader_tx_id = mvcc_store
@@ -1936,7 +1937,7 @@ fn test_commit_dep_threaded_multiple_dependents_abort() {
         let barrier_clone = barrier.clone();
         handles.push(std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mvcc_store = db_arc.get_mv_store().clone().unwrap();
             let tx_id = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
@@ -2008,7 +2009,7 @@ fn test_commit_dep_threaded_commit_resolves() {
     let db_arc = db.get_db();
     let reader_handle = std::thread::spawn(move || {
         let reader_conn = db_arc
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mvcc_store = db_arc.get_mv_store().clone().unwrap();
         let reader_tx_id = mvcc_store
@@ -2081,7 +2082,7 @@ fn test_commit_dep_threaded_readonly_abort_cascades() {
     let db_arc = db.get_db();
     let reader_handle = std::thread::spawn(move || {
         let reader_conn = db_arc
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mvcc_store = db_arc.get_mv_store().clone().unwrap();
         let reader_tx_id = mvcc_store
@@ -2202,7 +2203,7 @@ fn test_update_fails_when_speculatively_read_writer_aborts() {
 
         let writer_conn = db
             .db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let writer = db
             .mvcc_store
@@ -2228,7 +2229,7 @@ fn test_update_fails_when_speculatively_read_writer_aborts() {
 
         let updater_conn = db
             .db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let updater = db
             .mvcc_store
@@ -2283,7 +2284,7 @@ fn test_commit_dep_readonly_does_not_advance_timestamp() {
     let db_arc = db.get_db();
     let reader_handle = std::thread::spawn(move || {
         let reader_conn = db_arc
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mvcc_store = db_arc.get_mv_store().clone().unwrap();
         let reader_tx_id = mvcc_store
@@ -2345,7 +2346,7 @@ fn test_commit_dep_readonly_does_not_cause_spurious_busy() {
     let db_arc = db.get_db();
     let reader_handle = std::thread::spawn(move || {
         let reader_conn = db_arc
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mvcc_store = db_arc.get_mv_store().clone().unwrap();
         let reader_tx_id = mvcc_store
@@ -3553,7 +3554,7 @@ fn test_gc_incremental_keeps_held_reader_row() {
 
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.pager.load().clone()).unwrap();
     assert_eq!(db.mvcc_store.read(tx2, &row_id).unwrap().unwrap(), row);
@@ -4152,7 +4153,7 @@ fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
     observe.set_lock(mv_store.blocking_checkpoint_lock.clone());
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx_id = mv_store
         .begin_exclusive_tx(conn.pager.load().clone(), None, &conn, None)
@@ -4209,7 +4210,7 @@ fn commit_validation_reports_conflict_for_evicted_tombstone_writer() {
     // walks this version chain.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.pager.load().clone()).unwrap();
     assert!(db

@@ -102,7 +102,7 @@ fn test_checksum_detects_corruption() {
         // Connecting should fail with a checksum error because the header page is corrupted
         let result = existing_db
             .db
-            .connect(ConnectOpts::new());
+            .connect(ConnectOpts::new(SessionRole::Superuser));
 
         match result {
             Ok(_) => panic!("should return error when connecting to corrupted DB"),

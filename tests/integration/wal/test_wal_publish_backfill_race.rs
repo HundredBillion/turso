@@ -71,10 +71,10 @@ fn setup(park: usize) -> Setup {
     )
     .unwrap();
     let a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let b = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     exec(&a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)").unwrap();
@@ -180,10 +180,10 @@ fn setup_hidden_root_reuse(park: usize) -> Setup {
     )
     .unwrap();
     let a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let b = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     exec(&a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)").unwrap();
@@ -263,10 +263,10 @@ fn total_commit_io_pumps_hidden_root_reuse() -> usize {
     )
     .unwrap();
     let a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let b = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     exec(&a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)").unwrap();
@@ -328,10 +328,10 @@ fn wal_stale_publish_backfill_hides_committed_rows() {
         )
         .unwrap();
         let a = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let b = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         exec(&a, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)").unwrap();
@@ -436,7 +436,7 @@ fn wal_stale_publish_backfill_hides_committed_rows() {
             let db2 = Database::open_file(io, "publish-backfill-race.db", Arc::new(SqliteDialect))
                 .unwrap();
             let c = db2
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mut stmt = c.prepare("PRAGMA integrity_check").unwrap();
             let mut msgs = Vec::new();
@@ -517,7 +517,7 @@ fn wal_stale_publish_backfill_can_point_table_at_restarted_index_root() {
         }
 
         let schema_writer =
-            s.db.connect(ConnectOpts::new())
+            s.db.connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
         let mut stale_schema_stmt = schema_writer
             .prepare("CREATE TABLE stale_keep(id INTEGER PRIMARY KEY, v INTEGER)")
@@ -586,7 +586,7 @@ fn wal_stale_publish_backfill_can_point_table_at_restarted_index_root() {
         )
         .unwrap();
         let c = db2
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         if exec_ints(
             &c,

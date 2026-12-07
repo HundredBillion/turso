@@ -15,7 +15,7 @@ fn ephemeral_table_opens_a_temp_file_only_when_it_spills() {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let count_union = |rows: i64| -> i64 {
         let sql = format!(

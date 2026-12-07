@@ -169,7 +169,7 @@ fn connection() -> Arc<Connection> {
     let options = OpenOptions::new(Arc::new(SqliteDialect)).table_overlay("notes", NotesOverlay);
     Database::open(Arc::new(MemoryIO::new()), ":memory:", options)
         .unwrap()
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 

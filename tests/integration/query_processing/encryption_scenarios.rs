@@ -82,7 +82,7 @@ fn connect(
     byte: Option<u8>,
 ) -> turso_core::Result<Arc<Connection>> {
     db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(byte.map(|byte| key(cipher, byte))),
     )
 }
@@ -443,7 +443,7 @@ fn s03_encryption_assignments_fail_during_preparation() {
         let connection = if encrypted {
             connect(&db, CipherMode::Aegis256, Some(KEY_A)).unwrap()
         } else {
-            db.connect(ConnectOpts::new())
+            db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
                 .unwrap()
         };
         let before = connection.get_encryption_cipher_mode();
@@ -669,10 +669,10 @@ fn s08_an_earlier_connection_and_earlier_schema_statement() {
     let env = Env::new("s08-plaintext");
     let db = env.open(env.base());
     let owner = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
         .unwrap();
     let peer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
         .unwrap();
     let mut early = peer.prepare("SELECT name FROM sqlite_schema").unwrap();
     assert!(owner.execute("PRAGMA cipher = 'aegis256'").is_err());
@@ -961,7 +961,7 @@ fn s17_negative_and_positive_boundary_controls() {
     .is_err());
     assert!(connect(&plain, CipherMode::Aegis256, Some(KEY_A)).is_err());
     let conn = plain
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
         .unwrap();
     assert!(conn.set_encryption_cipher(CipherMode::Aegis256).is_err());
     assert!(conn

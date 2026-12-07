@@ -65,7 +65,7 @@ fn database_open_with_allocator_uses_allocator_for_mvstore_skiplist() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     allocations.store(0, Ordering::Relaxed);
@@ -180,7 +180,7 @@ fn open_with_statement_allocator(
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     (db, conn)
 }

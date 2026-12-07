@@ -3200,7 +3200,7 @@ fn test_fts_mvcc_recovery(tmp_db: TempDatabase) {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         limbo_exec_rows(
@@ -3228,7 +3228,7 @@ fn test_fts_mvcc_recovery(tmp_db: TempDatabase) {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         limbo_exec_rows(
@@ -6882,7 +6882,7 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
     let db2 = open();
 
     let setup = db1
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     setup
         .execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
@@ -6919,7 +6919,7 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
     // Step 1: "process" 1, connection X pins an old snapshot and warms the
     // shared cache with FTS backing pages at that snapshot.
     let conn_x = db1
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn_x.execute("BEGIN").unwrap();
     let _ = run_rows(
@@ -6930,7 +6930,7 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
     // Step 2: "process" 2 commits FTS churn — deletes make old postings
     // dead (tombstones) and add new ones. Process 1's cache sees none of it.
     let writer = db2
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     for id in 0..50 {
         writer
@@ -6943,7 +6943,7 @@ fn multiprocess_shared_cache_serves_snapshot_consistent_pages() {
     // Step 3: process 1, connection Z begins a fresh snapshot: its
     // changed-detection clears the shared cache and loads some NEW pages.
     let conn_z = db1
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let _ = run_rows(&conn_z, "SELECT count(*) FROM docs WHERE id < 10");
 

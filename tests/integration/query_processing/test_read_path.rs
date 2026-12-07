@@ -1312,7 +1312,7 @@ fn test_column_range_reentry_after_io_yield() -> anyhow::Result<()> {
 
     {
         let db = open(io.clone())?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         conn.execute("CREATE TABLE t(a INTEGER, b TEXT, c TEXT, d INTEGER, e TEXT)")?;
         for i in 0..ROWS {
             conn.execute(
@@ -1329,7 +1329,7 @@ fn test_column_range_reentry_after_io_yield() -> anyhow::Result<()> {
     // A fresh Database over the same backing file starts with a cold page
     // cache, so every record (and its overflow chain) must be read back.
     let db = open(io.clone())?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     let mut stmt = conn.prepare("SELECT a, b, c, d, e FROM t")?;
     let mut io_yields = 0usize;
     let mut rows: Vec<(i64, usize, String, i64, String)> = Vec::new();
@@ -1404,7 +1404,7 @@ fn test_columns_before_overflow_value_do_not_read_overflow_pages() -> anyhow::Re
 
     {
         let db = open(io.clone())?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         conn.execute(
             "CREATE TABLE revisions(doc_id TEXT, rev INTEGER, saved_at INTEGER, body TEXT, tail TEXT)",
         )?;
@@ -1424,7 +1424,7 @@ fn test_columns_before_overflow_value_do_not_read_overflow_pages() -> anyhow::Re
     // cache, so every page the query needs is read again.
     let scan = |sql: &str| -> anyhow::Result<(Vec<Vec<Value>>, usize)> {
         let db = open(io.clone())?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         let mut stmt = conn.prepare(sql)?;
         let mut rows = Vec::new();
         let mut page_reads = 0;
@@ -1549,7 +1549,7 @@ fn test_negate_blob_subscript_invalid_utf8_no_panic() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1566,7 +1566,7 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE items(value)").unwrap();
 

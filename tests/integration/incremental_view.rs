@@ -28,7 +28,7 @@ fn aggregate_finalization_error_rolls_back_intermediate_state() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE aggregate_base(x)").unwrap();
     conn.execute(
@@ -72,7 +72,7 @@ fn create_test_connection() -> Result<Arc<Connection>> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
     // Create a test table
     conn.execute("CREATE TABLE test_table (id INTEGER PRIMARY KEY, value INTEGER)")?;
@@ -1579,7 +1579,7 @@ fn maintenance_insert_resumes_after_overflow_cell_yield() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE overflow_base(id INTEGER PRIMARY KEY, payload BLOB)")
         .unwrap();

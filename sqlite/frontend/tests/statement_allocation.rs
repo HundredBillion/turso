@@ -33,7 +33,7 @@ fn statement_allocation_sites_fail_only_the_statement() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     for sql in [
         "PRAGMA foreign_keys = ON",

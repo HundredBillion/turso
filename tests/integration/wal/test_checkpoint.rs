@@ -62,7 +62,7 @@ fn test_wal_truncate_checkpoint() {
     let walpath = path.path().join("test.db-wal");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test (id integer primary key, value text)")
         .unwrap();
@@ -107,7 +107,7 @@ fn test_shutdown_checkpoint_truncates_after_restart() {
     let walpath = path.path().join("test.db-wal");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test (id integer primary key, value text)")
         .unwrap();
@@ -167,7 +167,7 @@ fn run_checkpoint_until_done(pager: &turso_core::Pager, mode: CheckpointMode) ->
 fn test_checkpoint_truncate_reset_handling() {
     let (db, path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let walpath = path.path().join("test.db-wal");
@@ -223,7 +223,7 @@ fn test_checkpoint_truncate_reset_handling() {
 fn test_wal_checkpoint_truncate_db_file_contains_data() {
     let (db, path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let walpath = path.path().join("test.db-wal");
@@ -314,7 +314,7 @@ fn read_wal_header(path: &std::path::Path) -> sqlite3_ondisk::WalHeader {
 fn test_checkpoint_succeeds_after_rollback() {
     let (db, _path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE test(id integer primary key, value text)")
@@ -338,7 +338,7 @@ fn test_checkpoint_succeeds_after_rollback() {
 fn test_wal_checkpoint_defers_backfill_publication_until_db_sync() {
     let (db, _path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -361,7 +361,7 @@ fn test_wal_checkpoint_defers_backfill_publication_until_db_sync() {
 fn test_checkpoint_sync_mode_off_leaves_backfill_unpublished() {
     let (db, _path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -387,10 +387,10 @@ fn test_checkpoint_sync_mode_off_leaves_backfill_unpublished() {
 fn test_wal_passive_partial_then_complete() {
     let (db, _tmp) = get_database();
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn1
@@ -469,10 +469,10 @@ fn test_wal_passive_partial_then_complete() {
 fn test_wal_restart_blocks_readers() {
     let (db, _temp_dir) = get_database();
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Start a read transaction
@@ -539,7 +539,7 @@ fn test_wal_restart_blocks_readers() {
 fn test_wal_concurrent_readers_during_checkpoint() {
     let (db, _path) = get_database();
     let conn_writer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn_writer
@@ -549,10 +549,10 @@ fn test_wal_concurrent_readers_during_checkpoint() {
 
     // Start multiple readers at different points
     let conn_r1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn_r2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // R1 starts reading
@@ -604,10 +604,10 @@ fn test_wal_concurrent_readers_during_checkpoint() {
 fn test_wal_writer_blocks_restart_checkpoint() {
     let (db, _path) = get_database();
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn1
@@ -653,7 +653,7 @@ fn test_wal_writer_blocks_restart_checkpoint() {
 fn test_wal_read_transaction_required_before_write() {
     let (db, _path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("create table test(id integer primary key, value text)")
@@ -669,7 +669,7 @@ fn test_wal_read_transaction_required_before_write() {
 fn test_wal_multiple_readers_at_different_frames() {
     let (db, _path) = get_database();
     let conn_writer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn_writer
@@ -687,21 +687,21 @@ fn test_wal_multiple_readers_at_different_frames() {
     bulk_inserts(&conn_writer, 3, 5);
 
     let conn1 = &db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let (r1_frame, _stmt) = start_reader(conn1); // reader 1
 
     bulk_inserts(&conn_writer, 3, 5);
 
     let conn_r2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let (r2_frame, _stmt2) = start_reader(&conn_r2); // reader 2
 
     bulk_inserts(&conn_writer, 3, 5);
 
     let conn_r3 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let (r3_frame, _stmt3) = start_reader(&conn_r3); // reader 3
 
@@ -749,10 +749,10 @@ fn test_wal_multiple_readers_at_different_frames() {
 fn test_wal_stale_snapshot_in_write_transaction() {
     let (db, _path) = get_database();
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn1
@@ -795,7 +795,7 @@ fn test_wal_stale_snapshot_in_write_transaction() {
 fn test_wal_full_backfills_all() {
     let (db, _tmp) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Write some data to put frames in the WAL
@@ -829,10 +829,10 @@ fn test_wal_full_backfills_all() {
 fn test_wal_full_waits_for_old_reader_then_succeeds() {
     let (db, _tmp) = get_database();
     let writer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let reader = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     writer
@@ -917,7 +917,7 @@ fn test_wal_full_waits_for_old_reader_then_succeeds() {
 fn test_rollback_releases_read_lock() {
     let (db, _path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE t(x)").unwrap();
@@ -949,7 +949,7 @@ fn test_rollback_releases_read_lock() {
 fn test_savepoint_rollback_preserves_read_lock() {
     let (db, _path) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY)")

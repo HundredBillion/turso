@@ -730,7 +730,7 @@ fn earlier_setup(world: &mut World) {
     if !world.spec.plaintext {
         for cred in [Cred::Missing, Cred::OtherKey] {
             match db.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(world.connect_key(cred)),
             ) {
                 Ok(_) => panic!("{cred:?} connected before the first write"),
@@ -740,7 +740,7 @@ fn earlier_setup(world: &mut World) {
     }
     let owner = db
         .connect(
-            ConnectOpts::new().with_encryption_key(
+            ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(
                 if world.spec.plaintext {
                     None
                 } else {
@@ -769,7 +769,7 @@ fn earlier_setup(world: &mut World) {
     for actor in &mut world.actors {
         if world.spec.plaintext {
             actor.connection = Some(
-                db.connect(ConnectOpts::new())
+                db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
                     .unwrap(),
             );
         }
@@ -796,7 +796,7 @@ fn cold_setup(trace: &mut Trace, world: &mut World) {
         .unwrap();
         let owner = db
             .connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(Some(self::key(cipher, key))),
             )
             .unwrap();
@@ -838,7 +838,7 @@ fn create_target(world: &mut World) {
     .unwrap();
     let connection = db
         .connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(self::key(cipher, target_key))),
         )
         .unwrap();
@@ -1224,7 +1224,7 @@ fn connect_command(world: &mut World, actor: usize, cred: Cred, open: bool) -> S
     let result = if open {
         Database::open(world.io.clone(), &world.path, world.options(cred)).and_then(|db| {
             db.connect(
-                ConnectOpts::new().with_encryption_key(key),
+                ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(key),
             )
             .map(|connection| (Some(db), connection))
         })
@@ -1232,7 +1232,7 @@ fn connect_command(world: &mut World, actor: usize, cred: Cred, open: bool) -> S
         match world.any_database() {
             Some(db) => db
                 .connect(
-                    ConnectOpts::new().with_encryption_key(key),
+                    ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(key),
                 )
                 .map(|connection| (None, connection)),
             None => return "skipped: no open database".to_string(),
@@ -1830,7 +1830,7 @@ fn postconditions(trace: &mut Trace, mut world: World) {
     };
     let reopened = Database::open(world.io.clone(), &world.path, options).unwrap();
     let recovery = reopened
-        .connect(ConnectOpts::new().with_encryption_key(key))
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(key))
         .unwrap();
 
     let rows: Vec<(i64, String)> = recovery.exec_rows("SELECT id, value FROM secrets ORDER BY id");
@@ -1859,13 +1859,13 @@ fn postconditions(trace: &mut Trace, mut world: World) {
         let other = if bound_key == 1 { 2 } else { 1 };
         check_connection_refusal(
             &world,
-            reopened.connect(ConnectOpts::new()),
+            reopened.connect(ConnectOpts::new(turso_core::SessionRole::Superuser)),
             "the reopened database accepted a keyless connection",
         );
         check_connection_refusal(
             &world,
             reopened.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(Some(self::key(cipher, other))),
             ),
             "the reopened database accepted a different key",

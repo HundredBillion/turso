@@ -85,7 +85,8 @@ impl SyncEncryption {
 
     /// Connection options using the local key and a superuser session.
     pub fn connect_options(&self) -> ConnectOpts {
-        ConnectOpts::new().with_encryption_key(self.local_key.clone())
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
+            .with_encryption_key(self.local_key.clone())
     }
 
     /// Database-open encryption options, absent when there is no local key.

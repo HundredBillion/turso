@@ -64,7 +64,7 @@ fn open_with_limbo_and_check(db_path: &Path, enable_mvcc: bool) -> (u8, u8) {
 
     // Connect to ensure initialization is complete
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Enable MVCC if requested
@@ -305,7 +305,7 @@ fn test_pragma_journal_mode_wal_to_mvcc_with_pending_wal() {
         .expect("Failed to open database with limbo (non-MVCC)");
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         // Insert some data to ensure WAL has content
@@ -341,7 +341,7 @@ fn test_pragma_journal_mode_wal_to_mvcc_with_pending_wal() {
     .expect("Failed to open database with limbo (MVCC enabled)");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Switch to MVCC mode via PRAGMA
@@ -412,7 +412,7 @@ fn test_pragma_journal_mode_mvcc_to_wal() {
         .expect("Failed to open database with limbo");
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         // Switch to MVCC mode via PRAGMA
@@ -446,7 +446,7 @@ fn test_pragma_journal_mode_mvcc_to_wal() {
     .expect("Failed to open MVCC database with limbo");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let result = conn
@@ -517,7 +517,7 @@ fn test_pragma_journal_mode_multiple_switches() {
     .expect("Failed to open database");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Switch to MVCC
@@ -615,7 +615,7 @@ fn test_pragma_journal_mode_query() {
     .expect("Failed to open database");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Query current journal mode (should be WAL)
@@ -645,7 +645,7 @@ fn test_pragma_journal_mode_query() {
     .expect("Failed to open database");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Switch to MVCC mode via PRAGMA
@@ -694,7 +694,7 @@ fn test_pragma_journal_mode_data_persistence_after_switch() {
         .expect("Failed to open database");
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         // Switch to MVCC
@@ -725,7 +725,7 @@ fn test_pragma_journal_mode_data_persistence_after_switch() {
         .expect("Failed to reopen database");
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         // Verify data persisted
@@ -761,7 +761,7 @@ fn test_autoincrement_continues_after_switch_to_mvcc_and_reopen() {
     {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT)")
             .unwrap();
@@ -771,11 +771,11 @@ fn test_autoincrement_continues_after_switch_to_mvcc_and_reopen() {
     {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.pragma_update("journal_mode", "'mvcc'").unwrap();
         let other_conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         other_conn
             .execute("INSERT INTO posts (title) VALUES ('c')")
@@ -791,7 +791,7 @@ fn test_autoincrement_continues_after_switch_to_mvcc_and_reopen() {
     for _ in 0..2 {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         assert_eq!(posts(&conn).len(), 3);
     }
@@ -807,14 +807,14 @@ fn test_autoincrement_continues_after_switch_to_mvcc_and_reopen() {
         )
         .expect("a read-only open must not need to write");
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         assert_eq!(posts(&conn).len(), 3);
     }
     {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("INSERT INTO posts (title) VALUES ('d')")
             .unwrap();
@@ -836,7 +836,7 @@ fn test_autoincrement_watermark_is_committed_when_opening_mvcc_database() {
     {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT)")
             .unwrap();
@@ -848,14 +848,14 @@ fn test_autoincrement_watermark_is_committed_when_opening_mvcc_database() {
     {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM posts");
         assert_eq!(rows, vec![(2,)]);
     }
     let db = open_db(&db_path);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("INSERT INTO posts (title) VALUES ('c')")
         .unwrap();
@@ -898,7 +898,7 @@ fn test_switch_to_mvcc_inside_transaction_is_rejected() {
     {
         let db = open_db(&db_path);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT)")
             .unwrap();
@@ -914,7 +914,7 @@ fn test_switch_to_mvcc_inside_transaction_is_rejected() {
     }
     let db = open_db(&db_path);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let rows: Vec<(i64, String)> = conn.exec_rows("SELECT id, title FROM posts");
     assert_eq!(rows, vec![(1, "a".to_string())]);
@@ -950,7 +950,7 @@ fn open_with_limbo_readonly_and_check(db_path: &Path, enable_mvcc: bool) -> (u8,
 
     // Connect to ensure initialization is complete
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Try to enable MVCC if requested (will fail in readonly mode, which is expected)
@@ -1080,7 +1080,7 @@ fn test_readonly_pragma_journal_mode_cannot_change() {
     .expect("Failed to open database in readonly mode");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Try to switch to MVCC mode via PRAGMA - this should return an error
@@ -1125,7 +1125,7 @@ fn test_readonly_mvcc_db_can_be_read() {
         .expect("Failed to open database");
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         // Switch to MVCC mode via PRAGMA
@@ -1158,7 +1158,7 @@ fn test_readonly_mvcc_db_can_be_read() {
     .expect("Failed to open MVCC database in readonly mode");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Verify we can read data
@@ -1203,7 +1203,9 @@ fn test_readonly_first_writer_activation_preserves_readers() {
             )
         };
         let db = open(OpenFlags::ReadOnly).unwrap();
-        let reader = db.connect(ConnectOpts::new().with_readonly(true)).unwrap();
+        let reader = db
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
         reader.execute("BEGIN").unwrap();
         let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
@@ -1211,7 +1213,7 @@ fn test_readonly_first_writer_activation_preserves_readers() {
         let writer_db = open(OpenFlags::None).unwrap();
         assert!(Arc::ptr_eq(&db, &writer_db));
         let writer = writer_db
-            .connect(ConnectOpts::new().with_readonly(false))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
             .unwrap();
         if legacy {
             assert!(matches!(
@@ -1287,7 +1289,9 @@ fn test_readonly_orphan_wal_is_preserved_until_writer_open() {
         )
     };
     let db = open(OpenFlags::ReadOnly).unwrap();
-    let reader = db.connect(ConnectOpts::new().with_readonly(true)).unwrap();
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
+        .unwrap();
     let rows: Vec<(i64,)> = reader.exec_rows("PRAGMA schema_version");
     assert_eq!(rows, vec![(0,)]);
     assert_eq!(std::fs::read(&path).unwrap(), Vec::<u8>::new());
@@ -1295,7 +1299,7 @@ fn test_readonly_orphan_wal_is_preserved_until_writer_open() {
     let writable = open(OpenFlags::None).unwrap();
     assert!(Arc::ptr_eq(&db, &writable));
     let writer = writable
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     writer
         .execute("CREATE TABLE fresh(x); INSERT INTO fresh VALUES(1)")
@@ -1493,7 +1497,7 @@ fn test_readonly_allows_external_writer_and_rejects_stale_activation() {
         }
         let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
         let reader = database
-            .connect(ConnectOpts::new().with_readonly(true))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
             .unwrap();
         let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
         assert_eq!(rows, vec![(1,)]);
@@ -1521,7 +1525,7 @@ fn test_readonly_allows_external_writer_and_rejects_stale_activation() {
             .collect();
         let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
         let writer = writer_db
-            .connect(ConnectOpts::new().with_readonly(false))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
             .unwrap();
         let result = writer.execute("INSERT INTO t(val) VALUES ('stale')");
         assert!(
@@ -1547,14 +1551,14 @@ fn test_readonly_falls_back_while_external_reader_is_open() {
     let child = hold_external_sqlite_reader(&path);
     let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
     assert_eq!(rows, vec![(1,)]);
     assert!(reader.is_readonly(turso_core::MAIN_DB_ID));
     let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     assert!(matches!(
         writer.execute("INSERT INTO t(val) VALUES ('blocked')"),
@@ -1573,12 +1577,12 @@ fn test_readonly_activation_lock_failure_is_retryable() {
     create_legacy_db(&path);
     let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     let child = hold_external_sqlite_reader(&path);
     let pending_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     let pending = pending_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     assert!(matches!(
         pending.execute("INSERT INTO t(val) VALUES ('blocked')"),
@@ -1590,7 +1594,7 @@ fn test_readonly_activation_lock_failure_is_retryable() {
     let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     assert!(Arc::ptr_eq(&database, &writer_db));
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     writer
         .execute("INSERT INTO t(val) VALUES ('retry')")
@@ -1617,13 +1621,13 @@ fn test_readonly_activation_rejects_replaced_wal() {
     std::fs::write(&wal_path, []).unwrap();
     let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let _reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     std::fs::remove_file(&wal_path).unwrap();
     std::fs::write(&wal_path, []).unwrap();
     assert!(
         matches!(open_readonly_activation_database(&path, OpenFlags::None).unwrap()
-            .connect(ConnectOpts::new().with_readonly(false)).unwrap()
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false)).unwrap()
             .execute("INSERT INTO t(val) VALUES ('stale')"),
             Err(turso_core::LimboError::InvalidArgument(ref message)) if message.contains("storage changed"))
     );
@@ -1636,13 +1640,15 @@ fn test_readonly_mvcc_activation_preserves_snapshot() {
     create_wal_db(&path);
     {
         let database = open_readonly_activation_database(&path, OpenFlags::Create).unwrap();
-        let connection = database.connect(ConnectOpts::new()).unwrap();
+        let connection = database
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
         connection.pragma_update("journal_mode", "'mvcc'").unwrap();
     }
     let before = readonly_storage_bytes(&path);
     let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     reader.execute("BEGIN").unwrap();
     let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
@@ -1651,7 +1657,7 @@ fn test_readonly_mvcc_activation_preserves_snapshot() {
     let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     assert!(Arc::ptr_eq(&database, &writer_db));
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     assert!(!writer.is_readonly(turso_core::MAIN_DB_ID));
     writer
@@ -1682,12 +1688,14 @@ fn test_readonly_mvcc_activation_rejects_changed_log() {
     create_wal_db(&path);
     {
         let database = open_readonly_activation_database(&path, OpenFlags::Create).unwrap();
-        let connection = database.connect(ConnectOpts::new()).unwrap();
+        let connection = database
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
         connection.pragma_update("journal_mode", "'mvcc'").unwrap();
     }
     let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let _reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     std::fs::OpenOptions::new()
         .append(true)
@@ -1698,7 +1706,7 @@ fn test_readonly_mvcc_activation_rejects_changed_log() {
     let before = readonly_storage_bytes(&path);
     assert!(
         matches!(open_readonly_activation_database(&path, OpenFlags::None).unwrap()
-            .connect(ConnectOpts::new().with_readonly(false)).unwrap()
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false)).unwrap()
             .execute("INSERT INTO t(val) VALUES ('stale')"),
             Err(turso_core::LimboError::InvalidArgument(ref message)) if message.contains("storage changed"))
     );
@@ -1715,7 +1723,9 @@ fn test_readonly_mvcc_alias_activates_canonical_log() {
     create_wal_db(&path);
     {
         let database = open_readonly_activation_database(&path, OpenFlags::Create).unwrap();
-        let connection = database.connect(ConnectOpts::new()).unwrap();
+        let connection = database
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
         connection.pragma_update("journal_mode", "'mvcc'").unwrap();
     }
     std::os::unix::fs::symlink(&path, &alias).unwrap();
@@ -1723,13 +1733,13 @@ fn test_readonly_mvcc_alias_activates_canonical_log() {
     {
         let database = open_readonly_activation_database(&alias, OpenFlags::ReadOnly).unwrap();
         let reader = database
-            .connect(ConnectOpts::new().with_readonly(true))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
             .unwrap();
         let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
         assert_eq!(rows, vec![(1,)]);
         let writer_db = open_readonly_activation_database(&alias, OpenFlags::None).unwrap();
         let writer = writer_db
-            .connect(ConnectOpts::new().with_readonly(false))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
             .unwrap();
         writer
             .execute("INSERT INTO t(val) VALUES ('canonical writer')")
@@ -1738,7 +1748,7 @@ fn test_readonly_mvcc_alias_activates_canonical_log() {
     }
     let database = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
     assert_eq!(rows, vec![(2,)]);
@@ -1768,7 +1778,7 @@ fn test_readonly_no_lock_does_not_activate_writer_authority() {
     let database =
         open_readonly_activation_database(&path, OpenFlags::ReadOnly | OpenFlags::NoLock).unwrap();
     let reader = database
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     assert!(database.is_readonly());
     let rows: Vec<(i64,)> = reader.exec_rows("SELECT count(*) FROM t");
@@ -1915,7 +1925,9 @@ fn test_readonly_activation_fault_process() {
     let mode = std::env::var("TURSO_ACTIVATION_FAULT_MODE").unwrap();
     if mode == "recover" {
         let db = open_readonly_activation_database(path, OpenFlags::None).unwrap();
-        let conn = db.connect(ConnectOpts::new().with_readonly(false)).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
+            .unwrap();
         let rows: Vec<(String,)> = conn.exec_rows("SELECT val FROM t");
         assert_eq!(rows, vec![("test".to_string(),)]);
         let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
@@ -1942,13 +1954,15 @@ fn test_readonly_activation_fault_process() {
         )
     };
     let db = open(OpenFlags::ReadOnly).unwrap();
-    let reader = db.connect(ConnectOpts::new().with_readonly(true)).unwrap();
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
+        .unwrap();
     let initial: Vec<(String,)> = reader.exec_rows("SELECT val FROM t");
     assert_eq!(initial, vec![("test".to_string(),)]);
     let mut cached = reader.prepare("SELECT val FROM t").unwrap();
     let writer_db = open(OpenFlags::None).unwrap();
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     let error = writer
         .execute("INSERT INTO t(val) VALUES ('unacknowledged')")
@@ -2177,7 +2191,7 @@ fn test_unused_pending_writer_close_preserves_files() {
     let before = readonly_storage_bytes(&path);
     let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     let rows: Vec<(i64,)> = writer.exec_rows("SELECT count(*) FROM t");
     assert_eq!(rows, vec![(1,)]);
@@ -2196,7 +2210,7 @@ fn test_pending_legacy_writer_must_end_own_read_before_upgrade() {
     let db = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
     let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     writer.execute("BEGIN").unwrap();
     let rows: Vec<(i64,)> = writer.exec_rows("SELECT count(*) FROM t");
@@ -2271,7 +2285,9 @@ fn test_readonly_authority_default_open_waits_before_opening_alias_descriptor() 
     );
     drop(first);
     drop(second);
-    let writer = b.connect(ConnectOpts::new().with_readonly(false)).unwrap();
+    let writer = b
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
+        .unwrap();
     writer
         .execute("INSERT INTO t(val) VALUES ('writer')")
         .unwrap();
@@ -2303,7 +2319,7 @@ fn test_readonly_authority_is_not_retained_by_an_independent_attachment() {
     )
     .unwrap();
     let reader = main
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     let aux_quoted = aux_path.to_string_lossy().replace('\'', "''");
     reader
@@ -2312,7 +2328,7 @@ fn test_readonly_authority_is_not_retained_by_an_independent_attachment() {
     let independent_aux =
         open_readonly_activation_database(&aux_path, OpenFlags::ReadOnly).unwrap();
     let writer = main
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     writer
         .execute("INSERT INTO t(val) VALUES ('writer')")
@@ -2351,7 +2367,7 @@ fn test_cached_attached_reader_rejects_poisoned_writer_authority() {
     )
     .unwrap();
     let reader = main
-        .connect(ConnectOpts::new().with_readonly(true))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
         .unwrap();
     let quoted = aux_path.to_string_lossy().replace('\'', "''");
     reader.execute(format!("ATTACH '{quoted}' AS aux")).unwrap();
@@ -2365,7 +2381,7 @@ fn test_cached_attached_reader_rejects_poisoned_writer_authority() {
     }
     let writer_db = open_readonly_activation_database(&aux_path, OpenFlags::None).unwrap();
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     assert!(writer
         .execute("INSERT INTO t(val) VALUES ('unacknowledged')")
@@ -2395,7 +2411,9 @@ fn test_prepared_attached_query_after_detach_returns_error() {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    let conn = db.connect(ConnectOpts::new()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     let quoted = aux_path.to_string_lossy().replace('\'', "''");
     conn.execute(format!("ATTACH '{quoted}' AS aux")).unwrap();
     let mut prepared = conn.prepare("SELECT val FROM aux.t").unwrap();
@@ -2426,7 +2444,9 @@ fn test_large_readonly_database_opens_without_reading_unused_blob_pages() {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    let conn = db.connect(ConnectOpts::new().with_readonly(true)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
+        .unwrap();
     let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM t");
     assert_eq!(rows, vec![(1,)]);
     let requested = state
@@ -2450,12 +2470,14 @@ fn test_empty_readonly_file_can_later_accept_a_writer() {
     let path = dir.path().join("empty.db");
     std::fs::write(&path, []).unwrap();
     let db = open_readonly_activation_database(&path, OpenFlags::ReadOnly).unwrap();
-    let reader = db.connect(ConnectOpts::new().with_readonly(true)).unwrap();
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(true))
+        .unwrap();
     let rows: Vec<(i64,)> = reader.exec_rows("SELECT 1");
     assert_eq!(rows, vec![(1,)]);
     let writer_db = open_readonly_activation_database(&path, OpenFlags::None).unwrap();
     let writer = writer_db
-        .connect(ConnectOpts::new().with_readonly(false))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(false))
         .unwrap();
     writer.execute("CREATE TABLE t(x)").unwrap();
     writer.execute("INSERT INTO t VALUES (7)").unwrap();

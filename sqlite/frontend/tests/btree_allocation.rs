@@ -23,7 +23,7 @@ fn overwrite_survives_overflow_cell_allocation_failure() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, "overflow-cell-fault.db", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")

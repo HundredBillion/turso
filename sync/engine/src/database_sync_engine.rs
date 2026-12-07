@@ -44,6 +44,7 @@ use crate::{
     wal_session::WalSession,
     Result,
 };
+use turso_core::SessionRole;
 
 #[derive(Clone, Debug)]
 pub struct DatabaseSyncEngineOpts {
@@ -140,7 +141,7 @@ impl DatabaseSyncEngineOpts {
         self.encryption
             .as_ref()
             .map(|config| config.connect_options())
-            .unwrap_or_else(|| ConnectOpts::new())
+            .unwrap_or_else(|| ConnectOpts::new(SessionRole::Superuser))
     }
 
     fn local_key(&self) -> Option<turso_core::EncryptionKey> {
@@ -4923,8 +4924,8 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
         let connect = || {
-            db.connect(turso_core::ConnectOpts::new())
-            .unwrap()
+            db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
+                .unwrap()
         };
 
         let pull_conn = connect();
@@ -5464,7 +5465,7 @@ mod tests {
             turso_core::Database::open_file(io.clone(), &remote_path, Arc::new(SqliteDialect))
                 .unwrap();
         let remote_conn = remote_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         remote_conn
             .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
@@ -5594,7 +5595,7 @@ mod tests {
                     Error::DatabaseSyncEngineError(format!("test verify open failed: {error}"))
                 })?;
                 let verify_conn = verify_db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .map_err(|error| {
                         Error::DatabaseSyncEngineError(format!(
                             "test verify connect failed: {error}"
@@ -5722,7 +5723,7 @@ mod tests {
                     &main_path,
                     Arc::new(SqliteDialect),
                 )?;
-                let verify_conn = verify_db.connect(ConnectOpts::new())?;
+                let verify_conn = verify_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
                 let mut stmt = verify_conn.prepare("SELECT id, value FROM items")?;
                 let mut rows = Vec::new();
                 while let Some(row) = run_stmt_once(&coro, &mut stmt).await? {
@@ -5813,7 +5814,7 @@ mod tests {
             turso_core::Database::open_file(io.clone(), &remote_path, Arc::new(SqliteDialect))
                 .unwrap();
         let remote_conn = remote_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         remote_conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         assert!(remote_conn.mvcc_enabled());
@@ -5958,7 +5959,7 @@ mod tests {
                     Error::DatabaseSyncEngineError(format!("test verify open failed: {error}"))
                 })?;
                 let verify_conn = verify_db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .map_err(|error| {
                         Error::DatabaseSyncEngineError(format!(
                             "test verify connect failed: {error}"
@@ -5997,7 +5998,7 @@ mod tests {
             turso_core::Database::open_file(io.clone(), &remote_path, Arc::new(SqliteDialect))
                 .unwrap();
         let remote_conn = remote_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         remote_conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         remote_conn
@@ -6126,7 +6127,7 @@ mod tests {
                 )
                 .unwrap();
                 let remote_conn = remote_db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap();
                 remote_conn.wal_auto_actions_disable();
                 remote_conn
@@ -6363,7 +6364,7 @@ mod tests {
             turso_core::Database::open_file(io.clone(), &main_path, Arc::new(SqliteDialect))
                 .unwrap();
         let foreign_conn = foreign_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         foreign_conn
             .execute("CREATE TABLE orphaned(id INTEGER PRIMARY KEY)")
@@ -6439,7 +6440,7 @@ mod tests {
         )
         .unwrap();
         let remote_conn = remote_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         remote_conn
             .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)")
@@ -6797,7 +6798,7 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db = turso_core::Database::open_file(io, &path, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         batches
             .iter()

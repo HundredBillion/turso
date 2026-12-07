@@ -465,7 +465,7 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
                     io.clone(),
                     path.to_str().unwrap(),
                     &options,
-                    turso_core::ConnectOpts::new(),
+                    turso_core::ConnectOpts::new(turso_core::SessionRole::Superuser),
                 )
                 .unwrap()
                 {

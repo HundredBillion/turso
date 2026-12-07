@@ -192,7 +192,7 @@ fn read_only_open_ids(db_path: &str, opts: DatabaseOpts) -> turso_core::Result<V
             None,
             Arc::new(SqliteDialect),
         )?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         let ids = get_rows(&conn, "SELECT id FROM t ORDER BY id")
             .iter()
             .map(|row| row[0].as_int().unwrap())
@@ -1391,7 +1391,7 @@ fn connect_async_yields_instead_of_spinning_on_preparing_commit_dependency() {
     let mut yielded = false;
     for _ in 0..1_000 {
         match database
-            .connect_async(ConnectOpts::new(), &mut state)
+            .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
             .unwrap()
         {
             turso_core::IOResult::Done(_) => panic!(
@@ -1423,7 +1423,7 @@ fn connect_async_yields_instead_of_spinning_on_preparing_commit_dependency() {
     }
     let conn = loop {
         match database
-            .connect_async(ConnectOpts::new(), &mut state)
+            .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
             .unwrap()
         {
             turso_core::IOResult::Done(conn) => break conn,
@@ -1475,7 +1475,7 @@ fn dropping_connect_async_state_mid_wait_does_not_block() {
     let mut yielded = false;
     for _ in 0..100 {
         match database
-            .connect_async(ConnectOpts::new(), &mut state)
+            .connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state)
             .unwrap()
         {
             turso_core::IOResult::Done(_) => panic!("connect must wait for the parked commit"),
@@ -2027,7 +2027,7 @@ impl MvccTestDb {
         let io = Arc::new(MemoryIO::new());
         let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         // Enable MVCC via PRAGMA
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -3028,7 +3028,7 @@ fn test_bootstrap_repairs_torn_short_log_before_metadata_init() {
         let io = Arc::new(PlatformIO::new().unwrap());
         let db = Database::open_file(io, &db_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
             .unwrap();
@@ -3041,7 +3041,7 @@ fn test_bootstrap_repairs_torn_short_log_before_metadata_init() {
         let io = Arc::new(PlatformIO::new().unwrap());
         let db = Database::open_file(io, &db_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         conn.close().unwrap();
@@ -3049,7 +3049,7 @@ fn test_bootstrap_repairs_torn_short_log_before_metadata_init() {
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, &db_path_str, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let meta = get_rows(
         &conn,
@@ -3095,7 +3095,7 @@ fn test_bootstrap_recovers_committed_wal_without_log_file() {
     )
     .expect("open should recover, not fail closed");
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .expect("connect should recover the committed WAL");
     let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
     assert_eq!(rows.len(), 1, "committed row must survive recovery");
@@ -3136,7 +3136,7 @@ fn test_bootstrap_recovers_truncate_checkpoint_killed_before_wal_truncate() {
     let db = Database::open_file(io, &db_path, Arc::new(SqliteDialect))
         .expect("a TRUNCATE checkpoint killed before its WAL truncate must stay openable");
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .expect("connect should complete the checkpoint");
     let rows = get_rows(&conn, "SELECT count(*), min(id), max(id) FROM t");
     assert_eq!(rows[0][0].as_int().unwrap(), 50);
@@ -3170,7 +3170,7 @@ fn test_full_checkpoint_reopen_recovers_truncate_mode() {
     let db = Database::open_file(io, &db_path, Arc::new(SqliteDialect))
         .expect("FULL checkpoint reopen should recover");
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .expect("connect should recover after FULL checkpoint");
     let rows = get_rows(&conn, "SELECT id, v FROM t ORDER BY id");
     assert_eq!(
@@ -3495,7 +3495,7 @@ fn test_begin_concurrent_on_readonly_connection_reads() {
     .unwrap();
     {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
@@ -3516,7 +3516,7 @@ fn test_begin_concurrent_on_readonly_connection_reads() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("BEGIN CONCURRENT").unwrap();
     let rows = get_rows(&conn, "SELECT id FROM t");
@@ -3699,7 +3699,7 @@ fn test_meta_recovery_case_3_no_wal_log_frames_without_valid_metadata_fails_clos
     // Ensure cold open after artifact tamper.
     let io = Arc::new(PlatformIO::new().unwrap());
     match Database::open_file(io, &db_path, Arc::new(SqliteDialect)) {
-        Ok(db2) => match db2.connect(ConnectOpts::new()) {
+        Ok(db2) => match db2.connect(ConnectOpts::new(SessionRole::Superuser)) {
             Ok(_) => panic!("expected connect to fail with Corrupt"),
             Err(err) => assert!(
                 matches!(err, LimboError::Corrupt(_)),
@@ -3779,7 +3779,7 @@ fn test_meta_recovery_case_5_committed_wal_missing_metadata_fails_closed() {
     );
     let io = Arc::new(PlatformIO::new().unwrap());
     match Database::open_file(io, &db_path, Arc::new(SqliteDialect)) {
-        Ok(db2) => match db2.connect(ConnectOpts::new()) {
+        Ok(db2) => match db2.connect(ConnectOpts::new(SessionRole::Superuser)) {
             Ok(_) => panic!("expected connect to fail closed"),
             Err(err) => assert!(matches!(err, LimboError::Corrupt(_))),
         },
@@ -3814,7 +3814,7 @@ fn test_meta_recovery_case_6_committed_wal_corrupt_metadata_fails_closed() {
     // Ensure cold open after artifact tamper.
     let io = Arc::new(PlatformIO::new().unwrap());
     if Database::open_file(io, &db_path, Arc::new(SqliteDialect)).is_ok_and(|db2| {
-        db2.connect(ConnectOpts::new())
+        db2.connect(ConnectOpts::new(SessionRole::Superuser))
             .is_ok()
     }) {
         panic!("expected connect to fail closed")
@@ -3844,7 +3844,7 @@ fn test_meta_recovery_case_7_metadata_table_shape_violation_fails_closed() {
     // Ensure cold open after artifact tamper.
     let io = Arc::new(PlatformIO::new().unwrap());
     if Database::open_file(io, &db_path, Arc::new(SqliteDialect)).is_ok_and(|db2| {
-        db2.connect(ConnectOpts::new())
+        db2.connect(ConnectOpts::new(SessionRole::Superuser))
             .is_ok()
     }) {
         panic!("expected connect to fail closed")
@@ -3877,7 +3877,7 @@ fn test_meta_recovery_case_9_metadata_row_deleted_fails_closed() {
     overwrite_file_with_junk(&wal_path, 0, 0);
     let io = Arc::new(PlatformIO::new().unwrap());
     match Database::open_file(io, &db_path, Arc::new(SqliteDialect)) {
-        Ok(db2) => match db2.connect(ConnectOpts::new()) {
+        Ok(db2) => match db2.connect(ConnectOpts::new(SessionRole::Superuser)) {
             Ok(_) => panic!("expected connect to fail closed"),
             Err(err) => assert!(matches!(err, LimboError::Corrupt(_))),
         },
@@ -4059,7 +4059,7 @@ fn test_passive_concurrent_transfer_preserves_sum_and_count() {
     let reader_db = db_arc.clone();
     let reader = std::thread::spawn(move || {
         let conn = reader_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA mvcc_checkpoint_threshold = 0")
             .unwrap();
@@ -4105,7 +4105,7 @@ fn test_passive_concurrent_transfer_preserves_sum_and_count() {
     let writer_db = db_arc;
     let writer = std::thread::spawn(move || {
         let conn = writer_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA mvcc_checkpoint_threshold = 0")
             .unwrap();
@@ -4366,7 +4366,7 @@ fn test_sequence_watermark_reader_never_skips_committed_rows_fuzz() {
         let done = done.clone();
         writers.push(std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             // Seed each writer differently so jitter (and thus the
             // commit/abort interleaving) varies between threads but stays
@@ -5366,7 +5366,7 @@ fn test_interrupted_drop_table_rolls_back_schema_table_and_indexes() {
     let path = ":memory:interrupted-drop-table-schema-rollback";
     let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -5414,7 +5414,7 @@ fn test_interrupted_drop_table_rolls_back_schema_table_and_indexes() {
     // commit the interrupted DROP TABLE's partial sqlite_schema delete.
     let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let target_schema_rows = get_rows(
         &conn,
@@ -6568,7 +6568,7 @@ fn test_index_scan_sees_its_own_insert_ahead_of_the_scan() {
                         conn.execute(begin).unwrap();
                         let writer = if insert_from_other_connection {
                             db.db
-                                .connect(ConnectOpts::new())
+                                .connect(ConnectOpts::new(SessionRole::Superuser))
                                 .unwrap()
                         } else {
                             conn.clone()
@@ -6735,7 +6735,7 @@ fn test_scan_skips_its_own_write_to_the_next_btree_entry() {
                         let (writer, expected) = if write_from_other_connection {
                             (
                                 db.db
-                                    .connect(ConnectOpts::new())
+                                    .connect(ConnectOpts::new(SessionRole::Superuser))
                                     .unwrap(),
                                 all_rows,
                             )
@@ -7244,7 +7244,7 @@ fn test_abandoned_journal_mode_mvcc_bootstrap_restores_connection() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     // Give the bootstrap real schema/WAL work to span several yields.
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
@@ -7930,7 +7930,7 @@ fn test_abandoned_drop() {
     let path = ":memory:";
     let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -7968,7 +7968,7 @@ fn test_abandoned_drop() {
         "reopen should not fail; abandoned DROP must not have committed its partial Delete",
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let after = get_rows(
         &conn,
@@ -8274,7 +8274,7 @@ fn test_autoincrement_insert_works_for_preexisting_table() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT)")
             .unwrap();
@@ -8297,7 +8297,7 @@ fn test_autoincrement_insert_works_for_preexisting_table() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'experimental_mvcc'")
             .unwrap();
@@ -8813,7 +8813,7 @@ fn test_mvcc_late_encryption_setup_keeps_metadata_bootstrapped() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Reproduce the deferred-key flow: encryption is enabled as a feature, but
@@ -9112,7 +9112,7 @@ fn test_mvcc_portable_changes_disabled_by_default() {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, portable_changes TEXT)")
@@ -9252,7 +9252,7 @@ fn test_mvcc_mode_supports_cdc_for_client_push() {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("PRAGMA capture_data_changes_conn('full,turso_cdc')")
@@ -9578,7 +9578,7 @@ fn test_mvcc_portable_changes_metadata_does_not_auto_enable_or_get_consumed() {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.set_mvcc_log_meta("client".to_string(), Some("client-a".to_string()));
@@ -10197,7 +10197,7 @@ fn test_snapshot_stability_full() {
         let mismatch_idx_b = mismatch_idx_b.clone();
         std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             while !stop.load(Ordering::Relaxed) && !mismatch.load(Ordering::Relaxed) {
                 if conn.execute("BEGIN CONCURRENT").is_err() {
@@ -10255,7 +10255,7 @@ fn test_snapshot_stability_full() {
         let next_id = next_id.clone();
         std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mut rng = ChaCha8Rng::seed_from_u64(0xCAFEF00D);
             while !stop.load(Ordering::Relaxed) && !mismatch.load(Ordering::Relaxed) {
@@ -10320,7 +10320,7 @@ fn test_snapshot_stability_full() {
         let next_id = next_id.clone();
         std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mut rng = ChaCha8Rng::seed_from_u64(0xDEADBEEF);
             while !stop.load(Ordering::Relaxed) && !mismatch.load(Ordering::Relaxed) {
@@ -10354,7 +10354,7 @@ fn test_snapshot_stability_full() {
         let ckpt_iters = ckpt_iters.clone();
         std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let modes = ["PASSIVE", "FULL", "RESTART", "TRUNCATE"];
             let mut idx = 0usize;
@@ -10377,7 +10377,7 @@ fn test_snapshot_stability_full() {
         let ddl_iters = ddl_iters.clone();
         std::thread::spawn(move || {
             let conn = db_arc
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mut i = 0u32;
             while !stop.load(Ordering::Relaxed) && !mismatch.load(Ordering::Relaxed) {
@@ -10583,7 +10583,7 @@ fn test_open_with_mvcc_option_converts_fresh_database() {
     );
     {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
             .unwrap();
@@ -10607,7 +10607,7 @@ fn test_open_with_mvcc_option_converts_fresh_database() {
     .unwrap();
     assert!(db.mvcc_enabled());
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let rows = get_rows(&conn, "SELECT id FROM t");
     assert_eq!(rows.len(), 1);
@@ -10630,7 +10630,7 @@ fn test_open_with_mvcc_option_converts_existing_wal_database() {
     assert!(!db.mvcc_enabled());
     {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, c TEXT)")
             .unwrap();
@@ -10650,7 +10650,7 @@ fn test_open_with_mvcc_option_converts_existing_wal_database() {
     .unwrap();
     assert!(db.mvcc_enabled(), "open must convert the WAL database");
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let rows = get_rows(&conn, "SELECT c FROM t");
     assert_eq!(rows.len(), 1);
@@ -10679,7 +10679,7 @@ fn test_open_with_mvcc_option_readonly_keeps_current_mode() {
     .unwrap();
     {
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
             .unwrap();
@@ -10701,7 +10701,7 @@ fn test_open_with_mvcc_option_readonly_keeps_current_mode() {
         "a read-only open cannot write the conversion"
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let rows = get_rows(&conn, "SELECT count(*) FROM t");
     assert_eq!(rows[0][0].as_int().unwrap(), 0);
@@ -11120,7 +11120,7 @@ fn busy_from_log_tx_does_not_block_subsequent_commit(group_commit: bool) {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         conn.close().unwrap();
@@ -11147,10 +11147,10 @@ fn busy_from_log_tx_does_not_block_subsequent_commit(group_commit: bool) {
     .unwrap();
 
     let conn_a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn_b = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn_a
         .execute(format!(
@@ -11390,7 +11390,7 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         conn.close().unwrap();
@@ -11409,7 +11409,7 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
     let storage = DeferredOnLogWriteCompleteStorage::new(inner_storage);
     let db = open_db(&storage, io.clone(), &path_str);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
         .unwrap();
@@ -12783,7 +12783,7 @@ fn test_bootstrap_rejects_torn_log_header_with_committed_wal() {
 
     let io = Arc::new(PlatformIO::new().unwrap());
     match Database::open_file(io, &db_path, Arc::new(SqliteDialect)) {
-        Ok(db) => match db.connect(ConnectOpts::new()) {
+        Ok(db) => match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
             Ok(_) => panic!("expected connect to fail with Corrupt"),
             Err(err) => assert!(matches!(err, LimboError::Corrupt(_))),
         },
@@ -12821,7 +12821,7 @@ fn test_bootstrap_rejects_corrupt_log_header_without_wal() {
 
     let io = Arc::new(PlatformIO::new().unwrap());
     match Database::open_file(io, &db_path, Arc::new(SqliteDialect)) {
-        Ok(db) => match db.connect(ConnectOpts::new()) {
+        Ok(db) => match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
             Ok(_) => panic!("expected connect to fail with Corrupt"),
             Err(err) => assert!(matches!(err, LimboError::Corrupt(_))),
         },
@@ -12851,7 +12851,7 @@ fn test_bootstrap_ignores_wal_frames_without_commit_marker() {
     let db2 =
         Database::open_file(io, &db_path, Arc::new(SqliteDialect)).expect("open should succeed");
     let conn2 = db2
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .expect("connect should succeed");
     let rows = get_rows(&conn2, "SELECT id, v FROM t ORDER BY id");
     assert_eq!(rows.len(), 1);
@@ -12941,7 +12941,7 @@ fn test_power_loss_after_checkpoint_recovery_skips_checkpointed_log_frames() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
@@ -12990,7 +12990,7 @@ fn test_switch_from_mvcc_to_wal_survives_power_loss() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
@@ -13836,7 +13836,7 @@ fn test_mvcc_portable_changes_resolve_user_table_after_cross_connection_checkpoi
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let creator = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     creator.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     creator.set_portable_logical_changes_enabled(true);
@@ -13851,7 +13851,7 @@ fn test_mvcc_portable_changes_resolve_user_table_after_cross_connection_checkpoi
     assert!(initial_rootpage < 0);
 
     let checkpoint = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     checkpoint
         .execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -13874,7 +13874,7 @@ fn test_mvcc_portable_changes_resolve_user_table_after_cross_connection_checkpoi
     }
 
     let writer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     writer.set_portable_logical_changes_enabled(true);
     writer

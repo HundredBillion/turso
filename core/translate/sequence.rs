@@ -34,8 +34,7 @@ use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
     SchemaEntryType,
 };
-use crate::translate::trigger_exec::rewrite_select_expressions;
-use crate::util::{escape_sql_string_literal, normalize_ident};
+use crate::util::{escape_sql_string_literal, normalize_ident, rewrite_select_expressions};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
@@ -70,7 +69,7 @@ pub fn sequence_backing_table_sql(seq_name: &str) -> String {
 /// initial row + ParseSchema). It is an engine table, so its sqlite_schema
 /// row is written here. The sqlite_schema cursor must already be open for
 /// writing.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_sequence_backing_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -125,7 +124,7 @@ fn emit_create_sequence_btree(program: &mut ProgramBuilder, database_id: usize) 
 /// Inserts the initial row into the new backing table of sequence
 /// `seq_name`, whose root page is in `table_root_reg`, and emits the
 /// ParseSchema that reads the table's `sqlite_schema` row.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_sequence_initial_row(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1065,7 +1064,7 @@ pub(crate) fn emit_sequence_descriptor_literals(
 }
 
 /// Translate CREATE SEQUENCE into bytecode that persists the definition in sqlite_schema.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_sequence(
     seq_name: &ast::QualifiedName,
     if_not_exists: bool,
@@ -1503,6 +1502,12 @@ fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) 
     let mut bound = false;
     rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
         bound |= bind_sequence_call(expr, resolver);
+        if let ast::Expr::Subquery(select)
+        | ast::Expr::Exists(select)
+        | ast::Expr::InSelect { rhs: select, .. } = expr
+        {
+            bound |= bind_sequence_names_in_select(select, resolver)?;
+        }
         Ok(())
     })?;
     Ok(bound)

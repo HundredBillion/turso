@@ -67,6 +67,7 @@ impl Drop for SyncBusyGuard {
 }
 
 pub use turso_core::types::FromValue;
+use turso_core::SessionRole;
 pub use turso_ext::{
     AggCtx, ContextDestructor, FinalizeFunction, InitAggFunction, ResultCode, ScalarFunction,
     StepFunction, Value as ExtensionValue, ValueDestructor,
@@ -1086,7 +1087,7 @@ impl TursoDatabase {
 
         let connection = if let Some(page_codec) = &self.config.page_codec {
             db.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(SessionRole::Superuser)
                     .with_page_codec(page_codec.clone())
                     .with_readonly(self.config.open_flags.contains(OpenFlags::ReadOnly)),
             )?
@@ -1099,7 +1100,7 @@ impl TursoDatabase {
                 None
             };
             db.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(SessionRole::Superuser)
                     .with_encryption_key(encryption_key)
                     .with_readonly(self.config.open_flags.contains(OpenFlags::ReadOnly)),
             )?
@@ -1235,7 +1236,7 @@ impl TursoConnection {
             .materialized_view_chosen_value_collations(view_name)?)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn register_external_scalar_function(
         &self,
         name: String,
@@ -1268,7 +1269,7 @@ impl TursoConnection {
         result_code_to_result(result, "register external scalar function")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn register_external_aggregate_function(
         &self,
         name: String,

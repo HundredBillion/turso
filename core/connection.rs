@@ -33,9 +33,9 @@ use crate::{
     vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback,
     CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
     ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
-    EncryptionKey, EncryptionOpts, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
-    QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value, VirtualTable,
-    WalAutoActions, WallClockInstant,
+    EncryptionKey, EncryptionOpts, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager,
+    Program, QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value,
+    VirtualTable, WalAutoActions, WallClockInstant,
 };
 use crate::{is_memory_like, turso_assert};
 use crate::{MAIN_DB_ID, TEMP_DB_ID};
@@ -45,6 +45,7 @@ use smallvec::SmallVec;
 use std::any::Any;
 use std::borrow::Cow;
 
+use crate::security::roles::SessionRole;
 use std::fmt::Display;
 use std::ops::Deref;
 #[cfg(feature = "simulator")]
@@ -1603,7 +1604,7 @@ impl Connection {
                 dialect,
             )?;
             let conn = db.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(SessionRole::Superuser)
                     .with_encryption_key(
                         encryption_opts
                             .as_ref()
@@ -1633,7 +1634,7 @@ impl Connection {
             .map(EncryptionKey::from_hex_string)
             .transpose()?;
         let conn = db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(SessionRole::Superuser)
                 .with_encryption_key(key)
                 .with_readonly(flags.contains(OpenFlags::ReadOnly)),
         )?;
@@ -3541,30 +3542,6 @@ impl Connection {
         }
     }
 
-    /// Each type of the main database as `(name, is built-in, kind of value
-    /// it is declared to read as, kind of value its DECODE gives)`, with the
-    /// kinds in their debug form.
-    #[cfg(feature = "test_helper")]
-    pub fn type_read_kinds(&self) -> std::vec::Vec<(String, bool, String, String)> {
-        let syms = self.syms.read();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            schema
-                .type_registry
-                .iter()
-                .map(|(name, type_def)| {
-                    let decoded =
-                        crate::translate::expr::expr_type::value_type(type_def, schema, &syms);
-                    (
-                        name.clone(),
-                        type_def.is_builtin,
-                        format!("{:?}", Some(type_def.value_type())),
-                        format!("{decoded:?}"),
-                    )
-                })
-                .collect()
-        })
-    }
-
     /// Clone the shared schema for `database_id`, bypassing the connection-local cache.
     ///
     /// Panics if `database_id` is neither main nor an attached database.
@@ -5375,9 +5352,7 @@ impl SymbolTable {
         name: &str,
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
-        self.functions
-            .get(name)
-            .or_else(|| self.functions.get(&crate::util::normalize_ident(name)))?
+        self.registrations_named(name)?
             .iter()
             .rev()
             .filter(|entry| {
@@ -5388,6 +5363,21 @@ impl SymbolTable {
             })
             .min_by_key(|entry| (entry.arg_counts.contains(&-1), entry.arg_counts.len()))
             .and_then(|entry| entry.function.clone())
+    }
+
+    /// The function with the name `name`, whatever number of arguments it
+    /// takes. When several are registered, the last one registered.
+    pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
+        self.registrations_named(name)?
+            .iter()
+            .rev()
+            .find_map(|entry| entry.function.as_ref())
+    }
+
+    fn registrations_named(&self, name: &str) -> Option<&Vec<FunctionRegistration>> {
+        self.functions
+            .get(name)
+            .or_else(|| self.functions.get(&crate::util::normalize_ident(name)))
     }
 
     pub fn insert_function(&mut self, name: String, function: Arc<function::ExternalFunc>) {
@@ -5471,6 +5461,7 @@ mod tests {
     use super::*;
     use crate::attach::AttachDatabaseState;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::security::roles::SessionRole;
     use crate::ConnectOpts;
     use crate::IOResult;
     use tempfile::TempDir;
@@ -5486,7 +5477,7 @@ mod tests {
             Arc::new(DialectThatCannotParse),
         )
         .unwrap();
-        db.connect(ConnectOpts::new())
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
     }
 
@@ -5602,13 +5593,13 @@ mod shuttle_encryption_tests {
                 race(
                     move || first_db
                         .connect(
-                            ConnectOpts::new()
+                            ConnectOpts::new(SessionRole::Superuser)
                                 .with_encryption_key(Some(key(1)))
                         )
                         .is_ok(),
                     move || second_db
                         .connect(
-                            ConnectOpts::new()
+                            ConnectOpts::new(SessionRole::Superuser)
                                 .with_encryption_key(Some(key(2)))
                         )
                         .is_ok()
@@ -5637,7 +5628,7 @@ mod shuttle_encryption_tests {
                     },
                     move || observer
                         .connect(
-                            ConnectOpts::new()
+                            ConnectOpts::new(SessionRole::Superuser)
                                 .with_encryption_key(Some(key(2)))
                         )
                         .is_ok()
@@ -5664,14 +5655,10 @@ mod shuttle_encryption_tests {
         )
         .unwrap();
         let first = db
-            .connect(
-                ConnectOpts::new().with_encryption_key(Some(key(1))),
-            )
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(1))))
             .unwrap();
         let second = db
-            .connect(
-                ConnectOpts::new().with_encryption_key(Some(key(1))),
-            )
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(1))))
             .unwrap();
         (db, first, second)
     }
@@ -5692,18 +5679,16 @@ mod shuttle_encryption_tests {
     fn assert_single_binding(db: &Arc<Database>, cipher: CipherMode, winner: u8) {
         let valid = db
             .connect(
-                ConnectOpts::new()
-                    .with_encryption_key(Some(key(winner))),
+                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(winner))),
             )
             .unwrap();
         assert_eq!(valid.get_encryption_cipher_mode(), Some(cipher));
         assert!(db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .is_err());
         assert!(db
             .connect(
-                ConnectOpts::new()
-                    .with_encryption_key(Some(key(3 - winner)))
+                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key(3 - winner)))
             )
             .is_err());
     }

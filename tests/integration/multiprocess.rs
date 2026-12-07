@@ -169,7 +169,7 @@ fn multiprocess_wal_rejects_journal_mode_mvcc_pragma() {
 
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let err = conn
         .execute("PRAGMA journal_mode = mvcc")
@@ -190,7 +190,7 @@ fn multiprocess_wal_rejects_opening_mvcc_database() {
     {
         let db = Database::open_file(io.clone(), db_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("create table test(id integer primary key, value text)")
             .unwrap();
@@ -267,7 +267,7 @@ fn database_open_async_with_default_flags_allows_second_multiprocess_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db_async(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -299,7 +299,7 @@ fn multiprocess_async_open_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db_async(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 1);
 }
@@ -351,7 +351,7 @@ fn plain_vacuum_rejects_multiprocess_wal_database() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -377,7 +377,7 @@ fn memory_database_query_can_close_without_checkpointing() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.query("VALUES ('ok')").unwrap();
@@ -431,7 +431,7 @@ fn multiprocess_sequence_nextval_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Signal that the connection is open (atomic loaded from disk). This is
@@ -567,7 +567,7 @@ fn test_multiprocess_concurrent_nextval_returns_distinct_values() {
         let io: Arc<dyn IO> = multiprocess_test_io();
         let db = open_multiprocess_db(io, db_path_str).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE SEQUENCE s START 1 INCREMENT 1")
             .unwrap();
@@ -595,7 +595,7 @@ fn test_multiprocess_nextval_after_other_process_committed_is_monotonic() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn_a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn_a
         .execute("CREATE SEQUENCE s START 1 INCREMENT 1")
@@ -651,7 +651,7 @@ fn test_multiprocess_setval_visible_to_other_process_nextval() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn_a = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn_a
         .execute("CREATE SEQUENCE s START 1 INCREMENT 1")
@@ -739,7 +739,7 @@ fn multiprocess_sequence_nextval_burst_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     std::fs::write(&ready_path, b"").expect("write ready marker");
@@ -820,7 +820,7 @@ fn test_multiprocess_nextval_burst_no_duplicates() {
         let io: Arc<dyn IO> = multiprocess_test_io();
         let db = open_multiprocess_db(io, db_path_str).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE SEQUENCE s START 1 INCREMENT 1")
             .unwrap();
@@ -948,7 +948,7 @@ fn multiprocess_autoinc_burst_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     std::fs::write(&ready_path, b"").expect("write ready marker");
@@ -1042,7 +1042,7 @@ fn test_multiprocess_autoinc_burst_no_duplicates() {
         let io: Arc<dyn IO> = multiprocess_test_io();
         let db = open_multiprocess_db(io, db_path_str).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT)")
             .unwrap();
@@ -1144,7 +1144,7 @@ fn test_multiprocess_autoinc_burst_no_duplicates() {
     let observer_db =
         open_multiprocess_db(observer_io, db_path_str).expect("reopen db for fresh observer");
     let observer_conn = observer_db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .expect("connect fresh observer");
 
     let count_rows = get_rows(&observer_conn, "SELECT COUNT(*) FROM t");
@@ -1206,7 +1206,7 @@ fn readonly_open_with_experimental_multiprocess_wal_allows_missing_coordination_
     {
         let db = Database::open_file(io.clone(), db_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("create table test(id integer primary key, value text)")
             .unwrap();
@@ -1237,7 +1237,7 @@ fn subprocess_database_open_selects_multiprocess_shm_backend() {
     );
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -1283,7 +1283,7 @@ fn subprocess_child_close_skips_shutdown_checkpoint_in_multiprocess_wal_mode() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("create table test(id integer primary key, value text)")
@@ -1334,7 +1334,7 @@ fn subprocess_database_open_survives_truncate_rewrite_cycles() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -1405,7 +1405,7 @@ fn multiprocess_shm_insert_child_process() {
     );
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("insert into test(value) values ('child')")
         .unwrap();
@@ -1425,7 +1425,7 @@ fn multiprocess_shm_insert_and_close_child_process() {
     );
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("insert into test(value) values ('child-close')")
         .unwrap();
@@ -1450,7 +1450,7 @@ fn multiprocess_shm_count_child_process() {
     );
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(count_test_rows(&conn), expected_count);
 }
@@ -1463,7 +1463,7 @@ fn subprocess_database_open_peer_refreshes_remote_schema_without_reopen() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table t(value integer, next_value integer)")
         .unwrap();
@@ -1528,7 +1528,7 @@ fn subprocess_database_open_parent_directly_uses_child_created_table() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table t(value integer)").unwrap();
 
@@ -1569,7 +1569,7 @@ fn subprocess_database_open_parent_translated_stmt_uses_child_created_table() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table t(value integer)").unwrap();
 
@@ -1613,7 +1613,7 @@ fn subprocess_database_open_parent_execute_uses_child_created_table() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table t(value integer)").unwrap();
 
@@ -1650,7 +1650,7 @@ fn subprocess_idle_begin_sees_table_created_by_other_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -1692,7 +1692,7 @@ fn multiprocess_shm_schema_child_process() {
     );
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table child_table(id integer primary key, value text)")
         .unwrap();
@@ -1708,7 +1708,7 @@ fn write_after_full_checkpoint_restarts_wal() {
 
     let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -1740,7 +1740,7 @@ fn write_after_full_checkpoint_restarts_wal() {
 fn test_rollback_releases_shared_read_lock_slot() {
     let (db, _dir) = open_rollback_test_db();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE t(x)").unwrap();
@@ -1767,7 +1767,7 @@ fn test_rollback_releases_shared_read_lock_slot() {
 fn test_rollback_releases_slot_zero_read_lock() {
     let (db, _dir) = open_rollback_test_db();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE test(id integer primary key, value text)")
@@ -1805,10 +1805,10 @@ fn test_rollback_releases_slot_zero_read_lock() {
 fn test_savepoint_then_tx_rollback_allows_restart_checkpoint_from_other_connection() {
     let (db, _dir) = open_rollback_test_db();
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn1
@@ -1890,7 +1890,7 @@ fn multiprocess_shm_db_file_reader_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("begin").unwrap();
     assert_eq!(count_test_rows(&conn), 1);
@@ -1916,7 +1916,7 @@ fn subprocess_db_file_reader_stops_checkpoint_in_other_process() {
 
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     conn.execute("create table test(id integer primary key, value text)")
@@ -2004,7 +2004,7 @@ fn subprocess_db_file_reader_allows_wal_restart_but_stops_backfill() {
 
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -2082,13 +2082,13 @@ fn checkpoints_and_reads_stay_correct_while_a_reader_holds_a_late_wal_frame() {
     let io = multiprocess_test_io();
     let db = open_multiprocess_db(io, dir.path().join("late-reader.db").to_str().unwrap()).unwrap();
     let readers = [
-        db.connect(ConnectOpts::new())
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap(),
-        db.connect(ConnectOpts::new())
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap(),
     ];
     let writer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     writer.execute("PRAGMA synchronous = NORMAL").unwrap();
     writer
@@ -2147,7 +2147,7 @@ fn checkpoints_and_reads_stay_correct_while_a_reader_holds_a_late_wal_frame() {
     assert!(checkpoint.everything_backfilled());
     assert_eq!(wal_max_frame(&writer), 0);
     let fresh = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(count_test_rows(&fresh), rows);
     assert_eq!(

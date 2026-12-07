@@ -121,7 +121,7 @@ fn run_with_stack(stack_size: usize, statements: Vec<String>) -> turso_core::Res
         .spawn(move || -> turso_core::Result<()> {
             let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
             let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect))?;
-            let conn = db.connect(ConnectOpts::new())?;
+            let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
             for sql in &statements {
                 conn.execute(sql)?;
             }
@@ -471,7 +471,7 @@ fn run_then_count(
             let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
             let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             for sql in &setup {
                 conn.execute(sql).unwrap();
@@ -638,7 +638,7 @@ fn rows_on_a_small_stack(sql: String) -> Vec<Vec<rusqlite::types::Value>> {
             let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
             let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             crate::common::limbo_exec_rows(&conn, &sql)
         })

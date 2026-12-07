@@ -5419,7 +5419,7 @@ fn conflict_abort_ckpt_indexed_update_body(db: MvccTestDbNoConn) {
     let reader_db = db_arc.clone();
     let reader_handle = std::thread::spawn(move || {
         let reader = reader_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         reader
             .execute("PRAGMA mvcc_checkpoint_threshold = 0")
@@ -5449,13 +5449,13 @@ fn conflict_abort_ckpt_indexed_update_body(db: MvccTestDbNoConn) {
     let writer_db = db_arc;
     let writer_handle = std::thread::spawn(move || {
         let conn1 = writer_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn1
             .execute("PRAGMA mvcc_checkpoint_threshold = 0")
             .unwrap();
         let conn2 = writer_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn2
             .execute("PRAGMA mvcc_checkpoint_threshold = 0")
@@ -6652,7 +6652,7 @@ fn update_survives_restart_when_prune_cannot_mark_its_key_again() {
         )
         .unwrap();
         let checkpointer = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         checkpointer
             .execute("PRAGMA journal_mode = 'mvcc'")
@@ -6692,7 +6692,7 @@ fn update_survives_restart_when_prune_cannot_mark_its_key_again() {
         assert!(dirty_stamp(&key).is_some());
 
         let writer = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         writer.execute("BEGIN CONCURRENT").unwrap();
         writer
@@ -6781,7 +6781,7 @@ fn update_survives_restart_when_prune_cannot_mark_its_key_again() {
     )
     .unwrap();
     let rows = get_rows(
-        &db.connect(ConnectOpts::new())
+        &db.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap(),
         "SELECT v FROM t WHERE id = 1",
     );
@@ -6861,7 +6861,7 @@ fn close_of_last_connection_does_not_fsync_wal() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("CREATE TABLE t(x)").unwrap();
@@ -6886,12 +6886,12 @@ fn close_of_last_connection_fsyncs_wal_with_frames_not_in_db_file() {
     )
     .unwrap();
     let writer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     writer.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     writer.execute("CREATE TABLE t(x)").unwrap();
     let reader = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     reader.execute("BEGIN").unwrap();
     reader.execute("SELECT * FROM t").unwrap();
@@ -6929,7 +6929,7 @@ fn checkpoint_with_queued_log_truncate_resets_log_offset() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")

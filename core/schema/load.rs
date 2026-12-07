@@ -640,6 +640,7 @@ impl LoadStep for ViewsAndIndexes {
 mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::security::roles::SessionRole;
     use crate::sync::atomic::{AtomicBool, Ordering};
     use crate::sync::Mutex;
     use crate::util::IOExt;
@@ -714,7 +715,7 @@ mod tests {
             )
             .unwrap();
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             assert_eq!(conn.mvcc_enabled(), mvcc);
             let found = Arc::new(AtomicBool::new(false));
@@ -750,7 +751,7 @@ mod tests {
         let db =
             Database::open_file(io.clone(), ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let shared = db.schema.lock().clone();
         let mut loader = SchemaLoader::new(
@@ -826,7 +827,7 @@ mod tests {
         let db =
             Database::open_file(io.clone(), ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.with_schema_mut(|schema| {
             schema.dialect_schema = Some(Arc::new("loaded before the reload"));

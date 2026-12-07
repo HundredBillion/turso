@@ -34,7 +34,7 @@ fn open_database(mvcc: bool) -> (Arc<Database>, Arc<Connection>) {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     if mvcc {
         execute(&db, &conn, "PRAGMA journal_mode = 'mvcc'");

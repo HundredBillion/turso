@@ -88,7 +88,8 @@ fn write_chunk(handle: HANDLE, event: HANDLE, pos: u64, data: &[u8]) -> Result<u
         if wait != WAIT_OBJECT_0 {
             return Err(last_os_error("pwrite WaitForSingleObject"));
         }
-        let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes_written, FALSE) };
+        let ok =
+            unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes_written, FALSE) };
         if ok == FALSE {
             return Err(last_os_error("pwrite GetOverlappedResult"));
         }
@@ -363,8 +364,7 @@ impl File for WindowsFile {
 
         while total_written < total_size {
             let remaining = &buf_slice[total_written..];
-            let written =
-                with_io_event(|event| write_chunk(self.handle, event, current_pos, remaining))?;
+            let written = with_io_event(|event| write_chunk(self.handle, event, current_pos, remaining))?;
             if written == 0 {
                 return Err(LimboError::CompletionError(CompletionError::IOError(
                     ErrorKind::UnexpectedEof,

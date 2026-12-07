@@ -19,7 +19,8 @@ use tracing::{debug, error, info};
 
 use turso_core::mvcc::persistent_storage::logical_log::frame_codec;
 use turso_core::{
-    CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionContext, OpenFlags, Value as CoreValue,
+    CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionContext, OpenFlags,
+    SessionRole, Value as CoreValue,
 };
 use turso_sqlite::SqliteDialect;
 use turso_sync_engine::server_proto::{
@@ -1728,7 +1729,7 @@ fn open_db_handle(path: &Path, config: &OpenConfig) -> Result<Arc<DbHandle>> {
         Arc::new(SqliteDialect),
     )?;
     let conn = db.connect(config.encryption.as_ref().map_or_else(
-        || ConnectOpts::new(),
+        || ConnectOpts::new(SessionRole::Superuser),
         SyncEncryption::connect_options,
     ))?;
     anyhow::ensure!(
@@ -2665,7 +2666,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         TursoSyncServer::new(
             "127.0.0.1:0".into(),

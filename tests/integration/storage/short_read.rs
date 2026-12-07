@@ -119,7 +119,7 @@ fn test_truncated_wal_returns_short_read_error() {
         // Error occurs during connect() when reading WAL frames
         match existing_db
             .db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
         {
             Ok(_) => panic!("Connection to database with truncated WAL must fail"),
             Err(err) => {
@@ -168,7 +168,7 @@ fn test_truncated_header_returns_short_read_error() {
         let existing_db = TempDatabase::new_with_existent(&db_path);
         match existing_db
             .db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
         {
             Ok(_) => panic!("Connection to database with truncated header must fail"),
             Err(err) => {
@@ -317,7 +317,7 @@ fn test_wal_short_reads_fail_open_without_losing_rows() {
             Ok(db) => {
                 io.limit_wal_reads(usize::MAX);
                 let conn = db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap();
                 let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t ORDER BY x");
                 panic!("WAL read limit {limit}: open succeeded with rows {rows:?}");
@@ -327,7 +327,7 @@ fn test_wal_short_reads_fail_open_without_losing_rows() {
         let db =
             Database::open(io.clone(), path, OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t ORDER BY x");
         assert_eq!(rows, vec![(1,), (2,), (3,), (4,)], "WAL read limit {limit}");
@@ -337,7 +337,7 @@ fn test_wal_short_reads_fail_open_without_losing_rows() {
             drop(db);
             let db = Database::open(io, path, OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t ORDER BY x");
             assert_eq!(

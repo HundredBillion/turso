@@ -24,7 +24,7 @@ fn open_run_drop_mvcc(
     .unwrap();
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.pragma_update("journal_mode", "'mvcc'").unwrap();
 

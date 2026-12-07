@@ -62,7 +62,7 @@ fn seed_db(mode: Mode) -> Fixture {
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     if matches!(mode, Mode::Mvcc) {

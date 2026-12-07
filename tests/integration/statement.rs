@@ -322,7 +322,7 @@ fn open_test_connection() -> turso_core::Result<Arc<turso_core::Connection>> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    db.connect(ConnectOpts::new())
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
 }
 
 #[test]
@@ -739,7 +739,7 @@ fn normal_step_preserves_execution_state_with_and_without_tracing() {
         let io = Arc::new(turso_core::MemoryIO::new());
         let db = turso_core::Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.set_vdbe_trace(trace);
         let mut stmt = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();

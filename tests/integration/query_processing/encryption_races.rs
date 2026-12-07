@@ -38,7 +38,7 @@ fn manager_schedule(
         let db = Database::open(io.clone(), path, encrypted.clone()).unwrap();
         let conn = db
             .connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(Some(key(CipherMode::Aegis256, 1))),
             )
             .unwrap();
@@ -205,7 +205,7 @@ fn manager_schedule(
                 actor.waiting_epoch = None;
                 if let Some(db) = &actor.db {
                     let result = db.connect(
-                        ConnectOpts::new()
+                        ConnectOpts::new(turso_core::SessionRole::Superuser)
                             .with_encryption_key(actor.key.clone()),
                     );
                     let peer_created = index == 1 && !creator_established;
@@ -336,7 +336,7 @@ fn manager_schedule(
     );
     let db = opened.unwrap();
     let connected = db.connect(
-        ConnectOpts::new().with_encryption_key(recovery_key),
+        ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(recovery_key),
     );
     assert!(
         connected.is_ok(),
@@ -364,7 +364,7 @@ fn manager_schedule(
         trace.observe("the replacement waiter wrote and read the marker");
         assert!(
             db.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(Some(key(CipherMode::Aegis256, 1)))
             )
             .is_err(),
@@ -446,11 +446,11 @@ fn page_one_schedule(
     .unwrap();
     let writer = db
         .connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(key(cipher, 1))),
         )
         .unwrap();
-    let reader_opts = ConnectOpts::new().with_encryption_key(
+    let reader_opts = ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(
         match credential {
             Credential::Missing => None,
             Credential::Wrong | Credential::WrongCipher => Some(key(cipher, 2)),
@@ -640,7 +640,7 @@ fn page_one_schedule(
     io.set_owner("recovery");
     let recovery = db
         .connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(key(cipher, 1))),
         )
         .unwrap();
@@ -680,13 +680,13 @@ fn page_one_schedule(
         }
     }
     assert!(
-        db.connect(ConnectOpts::new())
+        db.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
             .is_err(),
         "a keyless connection opened an encrypted database"
     );
     assert!(
         db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(key(cipher, 2)))
         )
         .is_err(),

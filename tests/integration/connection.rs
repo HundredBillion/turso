@@ -28,7 +28,7 @@ fn open_connection_with_opts(path: &std::path::Path, opts: DatabaseOpts) -> Arc<
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    db.connect(ConnectOpts::new())
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -70,10 +70,10 @@ fn test_named_memory_databases_on_same_io_are_distinct() {
     assert!(!Arc::ptr_eq(&draft_db, &synced_db));
 
     let draft = draft_db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let synced = synced_db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     for conn in [&draft, &synced] {
@@ -102,7 +102,7 @@ fn test_named_memory_database_reopened_on_same_io_sees_same_rows() {
     let first_db =
         Database::open_file(io.clone(), ":memory:reopen", Arc::new(SqliteDialect)).unwrap();
     let first = first_db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     first
         .execute("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(99)")
@@ -110,7 +110,7 @@ fn test_named_memory_database_reopened_on_same_io_sees_same_rows() {
 
     let second_db = Database::open_file(io, ":memory:reopen", Arc::new(SqliteDialect)).unwrap();
     let second = second_db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(query_single_i64(&second, "SELECT x FROM t"), 99);
 }
@@ -209,7 +209,7 @@ fn test_named_memory_parent_can_attach_real_file_database() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute(format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap()))
@@ -413,7 +413,7 @@ fn consume_stmt_reports_parse_error() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = open_db(&io, "consume-stmt-parse-error.db", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     assert!(conn.consume_stmt("SELECT * FROM").is_err());

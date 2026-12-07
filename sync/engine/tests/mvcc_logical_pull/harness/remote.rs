@@ -63,7 +63,7 @@ impl Remote {
                     hexkey: "0b".repeat(32),
                 })),
         )?;
-        let conn = db.connect(ConnectOpts::new().with_encryption_key(key))?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
         if mvcc {
             conn.execute("PRAGMA journal_mode = 'mvcc'")?;
             conn.set_portable_logical_changes_enabled(portable_changes);

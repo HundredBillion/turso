@@ -582,7 +582,7 @@ mod tests {
     fn memory_connection() -> Arc<Connection> {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
-        db.connect(ConnectOpts::new())
+        db.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
     }
 

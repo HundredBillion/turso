@@ -54,7 +54,7 @@ fn attach_encryption_matrix() -> anyhow::Result<()> {
                     attach_matrix_options(main_encrypted.then_some(CIPHER_A), mvcc, KEY_A),
                 )?;
                 let connection = main.connect(
-                    ConnectOpts::new().with_encryption_key(
+                    ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                         main_encrypted.then(|| EncryptionKey::from_hex_string(KEY_A).unwrap()),
                     ),
                 )?;
@@ -69,7 +69,7 @@ fn attach_encryption_matrix() -> anyhow::Result<()> {
                         attach_matrix_options(attached_cipher, mvcc, KEY_B),
                     )?;
                     let owner = attached.connect(
-                        ConnectOpts::new().with_encryption_key(
+                        ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                             attached_cipher.map(|_| EncryptionKey::from_hex_string(KEY_B).unwrap()),
                         ),
                     )?;
@@ -159,7 +159,7 @@ fn attach_encryption_matrix() -> anyhow::Result<()> {
                     attach_matrix_options(attached_cipher, mvcc, KEY_B),
                 )?;
                 let reader = reopened.connect(
-                    ConnectOpts::new().with_encryption_key(
+                    ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                         attached_cipher.map(|_| EncryptionKey::from_hex_string(KEY_B).unwrap()),
                     ),
                 )?;
@@ -184,7 +184,7 @@ fn attach_key_rejects_non_null_values_before_creating_a_file() -> anyhow::Result
             attach_matrix_options(main_encrypted.then_some(CIPHER_A), false, KEY_A),
         )?;
         let connection = db.connect(
-            ConnectOpts::new().with_encryption_key(
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                 main_encrypted.then(|| EncryptionKey::from_hex_string(KEY_A).unwrap()),
             ),
         )?;
@@ -328,7 +328,7 @@ fn authenticated_wal_import_preserves_target_encryption() -> anyhow::Result<()> 
             attach_matrix_options(Some(cipher), false, KEY_B),
         )?;
         let importer = target.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         )?;
         importer.execute("CREATE TABLE old(value)")?;
@@ -375,7 +375,7 @@ fn authenticated_wal_import_preserves_target_encryption() -> anyhow::Result<()> 
             attach_matrix_options(Some(cipher), false, KEY_B),
         )?;
         let connection = reopened.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         )?;
         let rows: Vec<(String,)> = connection.exec_rows("SELECT value FROM secrets");
@@ -400,7 +400,7 @@ fn synchronous_connect_keeps_statistics_read_failures_best_effort() -> anyhow::R
         path.to_str().unwrap(),
         OpenOptions::new(Arc::new(SqliteDialect)),
     )?;
-    let owner = db.connect(ConnectOpts::new())?;
+    let owner = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     owner.execute("CREATE TABLE data(value)")?;
     owner.execute("CREATE INDEX data_value ON data(value)")?;
     owner.execute("INSERT INTO data VALUES (1), (2), (3)")?;
@@ -413,7 +413,7 @@ fn synchronous_connect_keeps_statistics_read_failures_best_effort() -> anyhow::R
     let offset = (roots[0].0 as u64 - 1) * owner.get_page_size().get() as u64;
     io.fail_read_offset
         .store(offset, std::sync::atomic::Ordering::SeqCst);
-    let connection = db.connect(ConnectOpts::new());
+    let connection = db.connect(ConnectOpts::new(SessionRole::Superuser));
     assert_eq!(
         io.fail_read_offset
             .load(std::sync::atomic::Ordering::SeqCst),
@@ -799,7 +799,7 @@ fn test_per_page_encryption(tmp_db: TempDatabase) -> anyhow::Result<()> {
         // test connecting to encrypted db without using URI.
         assert!(tmp_db
             .db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
             .is_err());
     }
 
@@ -1109,7 +1109,7 @@ fn test_encryption_key_validation_with_cached_database(_db: TempDatabase) -> any
             turso_core::EncryptionKey::from_hex_string(correct_key).unwrap();
 
         let conn = main_db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(correct_encryption_key)),
         )?;
 
@@ -1136,7 +1136,7 @@ fn test_encryption_key_validation_with_cached_database(_db: TempDatabase) -> any
         )?;
 
         let conn = db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(correct_encryption_key)),
         )?;
 
@@ -1217,7 +1217,7 @@ fn test_encryption_key_validation_with_cached_database(_db: TempDatabase) -> any
         )?;
 
         let conn = db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(correct_encryption_key)),
         )?;
 
@@ -1288,7 +1288,7 @@ fn create_encrypted_db(
 
     let key = EncryptionKey::from_hex_string(hexkey)?;
     let conn = db.connect(
-        ConnectOpts::new().with_encryption_key(Some(key)),
+        ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(Some(key)),
     )?;
 
     conn.execute(format!(
@@ -1597,7 +1597,7 @@ fn test_vacuum_into_unencrypts(tmp_db: TempDatabase) -> anyhow::Result<()> {
     // 3. Execute VACUUM INTO using an authorized connection
     {
         let conn = tmp_db.db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(hexkey)?)),
         )?;
         conn.execute(format!("VACUUM INTO '{dest_path_str}'"))?;
@@ -1662,7 +1662,7 @@ fn test_encrypted_db_then_enable_mvcc_large_payload_chunked() -> anyhow::Result<
         )?;
         let key = EncryptionKey::from_hex_string(hex_key)?;
         let conn =
-            db.connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+            db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
         conn.execute("PRAGMA journal_mode = 'mvcc'")?;
         conn.execute("CREATE TABLE test (id INTEGER PRIMARY KEY, value TEXT)")?;
         conn.execute(format!("INSERT INTO test (value) VALUES ('{large_value}')"))?;
@@ -1689,7 +1689,7 @@ fn test_encrypted_db_then_enable_mvcc_large_payload_chunked() -> anyhow::Result<
         )?;
         let key = EncryptionKey::from_hex_string(hex_key)?;
         let conn =
-            db.connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+            db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
 
         let rows: Vec<(i64, i64, String, String)> = conn.exec_rows(
             "SELECT id, length(value), substr(value, 1, 16), substr(value, length(value) - 15, 16) FROM test",
@@ -1739,7 +1739,7 @@ fn test_encrypted_db_with_data_then_enable_mvcc() -> anyhow::Result<()> {
         )?;
         let key = EncryptionKey::from_hex_string(hex_key)?;
         let conn =
-            db.connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+            db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
         conn.execute("CREATE TABLE test (id INTEGER PRIMARY KEY, value TEXT)")?;
         conn.execute("INSERT INTO test (value) VALUES ('before mvcc')")?;
         for c in conn.cacheflush()? {
@@ -1759,7 +1759,7 @@ fn test_encrypted_db_with_data_then_enable_mvcc() -> anyhow::Result<()> {
         )?;
         let key = EncryptionKey::from_hex_string(hex_key)?;
         let conn =
-            db.connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+            db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
 
         // Pre-existing row should be readable
         let rows: Vec<(String,)> = conn.exec_rows("SELECT value FROM test");
@@ -1803,7 +1803,7 @@ fn test_encrypted_db_with_data_then_enable_mvcc() -> anyhow::Result<()> {
         )?;
         let key = EncryptionKey::from_hex_string(hex_key)?;
         let conn =
-            db.connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+            db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
 
         let rows: Vec<(String,)> = conn.exec_rows("SELECT value FROM test ORDER BY id");
         assert_eq!(
@@ -2058,7 +2058,7 @@ fn test_attach_encrypted_database_without_key_is_refused() -> anyhow::Result<()>
                     }),
             )?;
             let writer = encrypted.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
             )?;
             if mvcc {
@@ -2118,10 +2118,10 @@ fn test_cached_encrypted_database_validates_each_connection() -> anyhow::Result<
         }))?;
         assert!(Arc::ptr_eq(&cached, &tmp.db));
         assert!(cached
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
             .is_err());
         let wrong = cached.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         );
         assert!(matches!(
@@ -2131,7 +2131,7 @@ fn test_cached_encrypted_database_validates_each_connection() -> anyhow::Result<
             ))
         ));
         let reader = cached.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
         )?;
         let rows: Vec<(String,)> = reader.exec_rows("SELECT value FROM secrets");
@@ -2143,7 +2143,7 @@ fn test_cached_encrypted_database_validates_each_connection() -> anyhow::Result<
         let connect_async = |key: Option<EncryptionKey>| -> turso_core::Result<_> {
             let mut state = turso_core::ConnectAsyncState::new();
             let options =
-                ConnectOpts::new().with_encryption_key(key);
+                ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(key);
             loop {
                 match cached
                     .connect_async(options.clone(), &mut state)
@@ -2239,7 +2239,7 @@ fn test_encrypted_database_open_in_progress_rejects_invalid_credentials() -> any
         if let Ok(db) = drive(&mut turso_core::OpenDbAsyncState::new(), &wrong) {
             assert!(db
                 .connect(
-                    ConnectOpts::new()
+                    ConnectOpts::new(turso_core::SessionRole::Superuser)
                         .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
                 )
                 .is_err());
@@ -2249,7 +2249,7 @@ fn test_encrypted_database_open_in_progress_rejects_invalid_credentials() -> any
             assert!(Arc::ptr_eq(&db, &owner));
         }
         let conn = db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
         )?;
         conn.execute("CREATE TABLE correct_key(value TEXT)")?;
@@ -2266,11 +2266,11 @@ fn test_new_encrypted_database_checks_keys_after_first_write() -> anyhow::Result
     let writer = tmp.connect_limbo();
     assert!(tmp
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
         .is_err());
     assert_wrong_key_refusal(
         tmp.db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         ),
     );
@@ -2284,11 +2284,11 @@ fn test_new_encrypted_database_checks_keys_after_first_write() -> anyhow::Result
     assert_eq!(u16::from_be_bytes([bytes[16], bytes[17]]), 8192);
     assert!(tmp
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
         .is_err());
     assert_wrong_key_refusal(
         tmp.db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         ),
     );
@@ -2317,7 +2317,7 @@ fn test_first_encrypted_page_write_is_not_replaced_by_another_connection() -> an
             }),
     )?;
     let first = db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
     )?;
     let IOResult::IO(pending) = first.get_pager().maybe_allocate_page1()? else {
@@ -2326,7 +2326,7 @@ fn test_first_encrypted_page_write_is_not_replaced_by_another_connection() -> an
     pending.wait(&*io)?;
     assert_wrong_key_refusal(
         db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         ),
     );
@@ -2369,7 +2369,7 @@ fn test_failed_initial_write_keeps_encryption_identity() -> anyhow::Result<()> {
                 }),
         )?;
         let conn = db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
         )?;
         io.fault_after(path, failure, 0);
@@ -2380,7 +2380,7 @@ fn test_failed_initial_write_keeps_encryption_identity() -> anyhow::Result<()> {
         assert_eq!(conn.get_page_size().get(), page_size);
         assert!(db
             .connect(
-                ConnectOpts::new()
+                ConnectOpts::new(turso_core::SessionRole::Superuser)
                     .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
             )
             .is_err());
@@ -2398,7 +2398,7 @@ fn test_encryption_validation_recovers_from_read_error() -> anyhow::Result<()> {
             ":memory:encryption-validation-error",
             ReadLockDatabase::options_for(KEY_A),
         )?;
-        let opts = ConnectOpts::new()
+        let opts = ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?));
         let writer = db.connect(opts.clone())?;
         writer.execute("CREATE TABLE secrets(value TEXT)")?;
@@ -2447,7 +2447,7 @@ fn test_wrong_key_is_rejected_after_dropping_initial_writer() -> anyhow::Result<
             }),
     )?;
     let first = db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
     )?;
     let IOResult::IO(pending) = first.get_pager().maybe_allocate_page1()? else {
@@ -2456,11 +2456,11 @@ fn test_wrong_key_is_rejected_after_dropping_initial_writer() -> anyhow::Result<
     drop(first);
     pending.wait(&*io)?;
     assert!(db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser))
         .is_err());
     assert_wrong_key_refusal(
         db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
         ),
     );
@@ -2475,7 +2475,7 @@ fn test_wrong_key_is_rejected_after_dropping_initial_writer() -> anyhow::Result<
 fn test_wrong_key_connection_releases_its_read_lock() -> anyhow::Result<()> {
     let database = ReadLockDatabase::new("wrong-key-connection")?;
     let refused = database.db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
     );
     assert_wrong_key_refusal(refused);
@@ -2489,7 +2489,7 @@ fn test_wrong_key_connection_releases_its_read_lock_when_page_one_is_in_the_main
     let database = ReadLockDatabase::new("wrong-key-connection-main-file")?;
     database.assert_truncate_checkpoint_succeeds("before any refusal");
     let refused = database.db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
     );
     assert_wrong_key_refusal(refused);
@@ -2521,7 +2521,7 @@ fn test_wrong_key_attach_releases_its_read_lock() -> anyhow::Result<()> {
                 .with_attach(true),
         ),
     )?;
-    let main = main.connect(ConnectOpts::new())?;
+    let main = main.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))?;
     let refused = main.execute(format!(
         "ATTACH 'file:{}?cipher=aegis256&hexkey={KEY_B}' AS aux",
         database.path
@@ -2544,7 +2544,7 @@ fn test_missing_key_refusals_leave_no_read_lock() -> anyhow::Result<()> {
     let database = ReadLockDatabase::new("missing-key")?;
     let refused = database
         .db
-        .connect(ConnectOpts::new());
+        .connect(ConnectOpts::new(turso_core::SessionRole::Superuser));
     assert!(
         matches!(&refused, Err(LimboError::InvalidArgument(message)) if message.contains("requires an encryption key")),
         "a keyless connection must be refused: {:?}",
@@ -2559,7 +2559,7 @@ fn test_missing_key_refusals_leave_no_read_lock() -> anyhow::Result<()> {
                 .with_attach(true),
         ),
     )?;
-    let main = main.connect(ConnectOpts::new())?;
+    let main = main.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))?;
     assert!(main
         .execute(format!("ATTACH '{}' AS aux", database.path))
         .is_err());
@@ -2585,7 +2585,7 @@ impl ReadLockDatabase {
         let path = format!(":read-lock-{name}:");
         let db = Database::open(io.clone(), &path, Self::options_for(KEY_A))?;
         let owner = db.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
         )?;
         owner.execute("CREATE TABLE secrets(value TEXT)")?;
@@ -2738,7 +2738,7 @@ fn cached_open_with_different_io_uses_only_the_verifier() -> anyhow::Result<()> 
 #[test]
 fn cached_encrypted_connect_reads_the_header_before_the_page_1_read_lock() -> anyhow::Result<()> {
     let database = ReadLockDatabase::new("header-before-read-lock")?;
-    let opts = ConnectOpts::new()
+    let opts = ConnectOpts::new(turso_core::SessionRole::Superuser)
         .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?));
     let mut state = turso_core::ConnectAsyncState::new();
     let IOResult::IO(mut pending) = database.db.connect_async(opts.clone(), &mut state)? else {
@@ -2765,7 +2765,7 @@ fn connect_async_yields_and_cancellation_releases_read_transactions() -> anyhow:
         } else {
             "cancel-correct"
         })?;
-        let opts = ConnectOpts::new().with_encryption_key(Some(
+        let opts = ConnectOpts::new(turso_core::SessionRole::Superuser).with_encryption_key(Some(
             EncryptionKey::from_hex_string(if wrong { KEY_B } else { KEY_A })?,
         ));
         let mut cancelled = 0;
@@ -2876,7 +2876,7 @@ fn encrypted_reload_with_retained_completions() -> anyhow::Result<()> {
                 attach_matrix_options(Some(cipher), mvcc, KEY_A),
             )?;
             let owner = database.connect(
-                ConnectOpts::new()
+                ConnectOpts::new(SessionRole::Superuser)
                     .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
             )?;
             owner.execute("CREATE TABLE secrets(value TEXT)")?;
@@ -3035,7 +3035,7 @@ fn fresh_encrypted_rows(
         Arc::new(SqliteDialect),
     )?;
     let conn = db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
     )?;
     Ok(conn
@@ -3160,7 +3160,7 @@ fn cold_encrypted_attach_authenticates_before_catalog_publication() -> anyhow::R
         let path = format!(":cold-attach-{stop_after}:");
         let target = Database::open(io.clone(), &path, ReadLockDatabase::options_for(KEY_A))?;
         let owner = target.connect(
-            ConnectOpts::new()
+            ConnectOpts::new(turso_core::SessionRole::Superuser)
                 .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
         )?;
         owner.execute("CREATE TABLE secrets(value TEXT)")?;
@@ -3173,7 +3173,7 @@ fn cold_encrypted_attach_authenticates_before_catalog_publication() -> anyhow::R
             OpenOptions::new(Arc::new(SqliteDialect))
                 .db_opts(DatabaseOpts::new().with_encryption(true).with_attach(true)),
         )?;
-        let conn = main.connect(ConnectOpts::new())?;
+        let conn = main.connect(ConnectOpts::new(turso_core::SessionRole::Superuser))?;
         let mut statement = conn.prepare(format!(
             "ATTACH 'file:{path}?cipher={CIPHER_A}&hexkey={KEY_A}' AS aux"
         ))?;
@@ -3221,7 +3221,7 @@ fn regression_async_connect_state_cannot_change_database() -> anyhow::Result<()>
         ReadLockDatabase::options_for(KEY_A),
     )?;
     let owner_a = a.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
     )?;
     owner_a.execute("CREATE TABLE a_data(value TEXT)")?;
@@ -3231,13 +3231,13 @@ fn regression_async_connect_state_cannot_change_database() -> anyhow::Result<()>
         ReadLockDatabase::options_for(KEY_B),
     )?;
     let owner_b = b.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(turso_core::SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_B)?)),
     )?;
     owner_b.execute("PRAGMA journal_mode = 'mvcc'")?;
     owner_b.execute("CREATE TABLE secrets(value TEXT)")?;
     owner_b.execute("INSERT INTO secrets VALUES ('protected value')")?;
-    let opts = ConnectOpts::new()
+    let opts = ConnectOpts::new(turso_core::SessionRole::Superuser)
         .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?));
     let mut state = turso_core::ConnectAsyncState::new();
     let IOResult::IO(pending) = a.connect_async(opts.clone(), &mut state)? else {
@@ -3246,7 +3246,7 @@ fn regression_async_connect_state_cannot_change_database() -> anyhow::Result<()>
     pending.wait(io.as_ref())?;
     assert!(
         b.connect_async(
-            ConnectOpts::new(),
+            ConnectOpts::new(turso_core::SessionRole::Superuser),
             &mut state
         )
         .is_err(),
@@ -3330,12 +3330,12 @@ fn async_connect_authenticates_before_resolving_the_original_role() -> anyhow::R
         ReadLockDatabase::options_for(KEY_A),
     )?;
     let owner = db.connect(
-        ConnectOpts::new()
+        ConnectOpts::new(SessionRole::Superuser)
             .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?)),
     )?;
     owner.execute("CREATE TABLE secrets(value TEXT)")?;
     let named = |key: &str| -> anyhow::Result<ConnectOpts> {
-        Ok(ConnectOpts::new().with_role(SessionRole::Named("missing_role".into()))
+        Ok(ConnectOpts::new(SessionRole::Named("missing_role".into()))
             .with_encryption_key(Some(EncryptionKey::from_hex_string(key)?)))
     };
     let wrong = db.connect(named(KEY_B)?).err().unwrap();
@@ -3351,7 +3351,7 @@ fn async_connect_authenticates_before_resolving_the_original_role() -> anyhow::R
     };
     pending.wait(io.as_ref())?;
     loop {
-        match db.connect_async(ConnectOpts::new(), &mut state) {
+        match db.connect_async(ConnectOpts::new(SessionRole::Superuser), &mut state) {
             Ok(IOResult::IO(pending)) => pending.wait(io.as_ref())?,
             Ok(IOResult::Done(_)) => panic!("resumption must retain the original named role"),
             Err(error) => {
@@ -3386,7 +3386,7 @@ fn encrypted_mvcc_reload_preserves_key_and_log_encryption() -> anyhow::Result<()
             Arc::new(SqliteDialect),
         )?;
         let conn = db.connect(
-            ConnectOpts::new().with_encryption_key(Some(key.clone())),
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key.clone())),
         )?;
         conn.execute("PRAGMA journal_mode = 'mvcc'")?;
         conn.execute("CREATE TABLE t(value TEXT)")?;
@@ -3402,7 +3402,7 @@ fn encrypted_mvcc_reload_preserves_key_and_log_encryption() -> anyhow::Result<()
         drop(conn);
         db.reload_wal_after_external_restore_with_encryption_key(Some(key.clone()))?;
         let conn = db.connect(
-            ConnectOpts::new().with_encryption_key(Some(key.clone())),
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key.clone())),
         )?;
         conn.execute("INSERT INTO t VALUES ('after reload')")?;
     }
@@ -3416,7 +3416,7 @@ fn encrypted_mvcc_reload_preserves_key_and_log_encryption() -> anyhow::Result<()
             Arc::new(SqliteDialect),
         )?;
         let conn = db.connect(
-            ConnectOpts::new().with_encryption_key(Some(key.clone())),
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key.clone())),
         )?;
         let mut stmt = conn.prepare("SELECT value FROM t ORDER BY rowid")?;
         for expected in ["before reload", "after reload"] {
@@ -3436,7 +3436,7 @@ fn encrypted_mvcc_reload_preserves_key_and_log_encryption() -> anyhow::Result<()
         Arc::new(SqliteDialect),
     )?;
     let conn =
-        db.connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+        db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
     let rows = conn.prepare("SELECT count(*) FROM t")?.run_collect_rows()?;
     assert_eq!(rows, vec![vec![turso_core::Value::from_i64(2)]]);
     Ok(())

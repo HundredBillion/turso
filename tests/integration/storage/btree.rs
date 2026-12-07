@@ -44,7 +44,7 @@ fn get_database() -> (Arc<Database>, TempDir) {
 pub fn test_drop_page_in_balancing_issue_1203() {
     let (db, _temp_dir) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let queries = vec![
@@ -85,7 +85,7 @@ pub fn test_drop_page_in_balancing_issue_1203() {
 pub fn test_drop_page_in_balancing_issue_1203_2() {
     let (db, _temp_dir) = get_database();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let queries = vec![
@@ -144,7 +144,7 @@ fn wal_reuses_freelist_leaf_after_abandoned_overflowing_insert() {
     let db =
         Database::open_file(io, "freelist-stale-overflow.db", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("PRAGMA journal_mode = WAL").unwrap();
@@ -268,7 +268,7 @@ fn wal_overflowing_insert_resumes_after_yield_before_balance() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, "resume-overflow-yield.db", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("PRAGMA journal_mode = WAL").unwrap();

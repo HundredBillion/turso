@@ -176,7 +176,7 @@ fn open_turso() -> TursoDatabase {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     execute_turso(&db, &conn, "PRAGMA fts_merge_threshold = 0");
     execute_turso(

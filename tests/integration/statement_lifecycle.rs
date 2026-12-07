@@ -198,7 +198,7 @@ fn fail_rolls_back_base_rows_when_index_method_preparation_fails() {
         Arc::new(FailingPrepareIndexMethod),
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
@@ -461,7 +461,7 @@ fn fts_backing_store_ddl_yields_its_io_instead_of_pumping_it() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
@@ -554,7 +554,7 @@ fn fts_backing_store_ddl_survives_a_yield_at_every_cursor_boundary() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
@@ -664,7 +664,7 @@ fn fts_merge_resumes_and_rolls_back_at_each_phase(auto_merge: bool) {
             )
             .unwrap();
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             if mvcc {
                 conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -778,7 +778,7 @@ fn fts_backing_store_ddl_yields_real_io_on_a_deferred_backend() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         if mvcc {
             conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -852,7 +852,7 @@ fn toy_index_backing_store_ddl_yields_real_io_on_a_deferred_backend() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         if mvcc {
             conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -930,7 +930,7 @@ fn fail_commit_yields_real_io_on_a_deferred_backend() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         if mvcc {
             conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -972,7 +972,7 @@ fn fail_commit_yields_real_io_on_a_deferred_backend() {
 
         // Another connection sees only committed rows.
         let reader = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         assert_eq!(
             get_rows(&reader, "SELECT id FROM t ORDER BY id"),
@@ -1002,7 +1002,7 @@ fn abandoning_after_index_method_prepare_rolls_back_without_drop_io() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
@@ -1057,7 +1057,7 @@ fn open_mvcc_database_with_opts(path: &str, opts: DatabaseOpts) -> Arc<Database>
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     conn.close().unwrap();
@@ -1079,10 +1079,10 @@ impl SameConnectionWal {
         let io = Arc::new(MemoryIO::new());
         let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let observer = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         Self { conn, observer }
     }
@@ -1099,11 +1099,11 @@ impl SameConnectionMvcc {
         let io = Arc::new(MemoryIO::new());
         let db = Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         let observer = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         Self { conn, observer }
     }
@@ -1305,7 +1305,7 @@ fn test_returning_owner_drop_does_not_commit_interrupted_drop_table() {
     let path = ":memory:returning-owner-interrupted-drop-table";
     let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -1364,7 +1364,7 @@ fn test_returning_owner_drop_does_not_commit_interrupted_drop_table() {
         "reopen should not fail; dropping a RETURNING owner must not commit another statement's interrupted DROP",
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let after = get_rows(
         &conn,
@@ -1383,7 +1383,7 @@ fn test_interrupt_between_steps_rolls_back_returning_insert() {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
@@ -1407,7 +1407,7 @@ fn test_interrupt_while_mvcc_commit_waits_on_fsync_lets_commit_finish() -> anyho
     use crate::queued_io::{QueuedIo, QueuedIoOpKind};
     let io = Arc::new(QueuedIo::new());
     let db = Database::open_file(io.clone(), "mvcc-interrupt.db", Arc::new(SqliteDialect))?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("PRAGMA journal_mode = 'mvcc'")?;
     conn.execute("CREATE TABLE t(x INTEGER)")?;
     let mut stmt = conn.prepare("INSERT INTO t VALUES (1)")?;
@@ -1757,7 +1757,7 @@ fn test_wal_dropping_one_attached_reader_keeps_sibling_reader_locked() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     drive_attach(&conn, ":memory:wal-attached-sibling-readers-aux", "aux");
     conn.execute("CREATE TABLE aux.rows(id INTEGER PRIMARY KEY)")
@@ -1800,7 +1800,7 @@ fn review_attached_writer_success_is_not_lost_when_sibling_dropped() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let aux = ":memory:review-attached-writer-aux";
     drive_attach(&conn, aux, "aux");
@@ -1832,7 +1832,7 @@ fn review_transactionless_last_sibling_closes_attached_txn() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let aux = ":memory:review-attached-transactionless-aux";
     drive_attach(&conn, aux, "aux");
@@ -1990,14 +1990,14 @@ fn test_attached_only_returning_writer_defers_shared_auto_txn_commit() {
     let aux_path = aux_path.to_str().unwrap();
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     drive_attach(&conn, aux_path, "aux");
     conn.execute("CREATE TABLE aux.rows(id INTEGER PRIMARY KEY, v TEXT)")
         .unwrap();
 
     let observer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     drive_attach(&observer, aux_path, "aux");
 
@@ -2489,11 +2489,11 @@ fn open_fts_mvcc_db(path: &str) -> (Arc<Database>, Arc<Connection>, Arc<Connecti
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     let observer = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     (db, conn, observer)
 }
@@ -2598,7 +2598,7 @@ fn interrupt_during_fail_staging_keeps_fail_outcome() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();
@@ -2702,7 +2702,7 @@ fn external_aggregate_context_lives_while_a_prepared_statement_uses_it() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(x)").unwrap();
 

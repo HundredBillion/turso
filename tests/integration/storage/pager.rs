@@ -131,7 +131,7 @@ fn open_memory_database(path: &str) -> (Arc<turso_core::Database>, Arc<turso_cor
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = turso_core::Database::open_file(io, path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     (db, conn)
 }

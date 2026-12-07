@@ -181,7 +181,7 @@ fn run_scenario(short_write: bool, workload: Workload) -> anyhow::Result<()> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
 
@@ -227,14 +227,14 @@ fn run_scenario(short_write: bool, workload: Workload) -> anyhow::Result<()> {
     // A new connection has an empty page cache, so it reads every page from
     // the WAL or from the database file, as the backfill count says.
     assert_eq!(count_rows(&conn)?, rows);
-    let reader = db.connect(ConnectOpts::new())?;
+    let reader = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     assert_eq!(count_rows(&reader)?, rows);
 
     // Once writes work again, the connection commits and checkpoints.
     limit.store(u64::MAX, Ordering::SeqCst);
     conn.execute(format!("INSERT INTO t VALUES(100000, '{value}')"))?;
     assert_eq!(wal_checkpoint(&conn, "TRUNCATE")?, 0);
-    let reader = db.connect(ConnectOpts::new())?;
+    let reader = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     assert_eq!(count_rows(&reader)?, rows + 1);
     let mut stmt = reader.prepare("PRAGMA integrity_check")?;
     let mut integrity = Vec::new();

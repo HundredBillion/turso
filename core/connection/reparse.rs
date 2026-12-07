@@ -214,6 +214,7 @@ impl Connection {
 mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::security::roles::SessionRole;
     use crate::{ConnectOpts, Database};
 
     #[test]
@@ -225,7 +226,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.reparse_schema().unwrap();
     }
@@ -242,7 +243,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.with_schema_mut(|schema| {
             schema.dialect_schema = Some(Arc::new(()));

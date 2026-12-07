@@ -453,7 +453,7 @@ fn scan_with_writes(bencher: Bencher, kind: &str) {
             bench.execute("DELETE FROM t WHERE id % 2 = 1");
             let writer = bench
                 .db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let scan = bench.conn.prepare("SELECT v FROM t").unwrap();
             let write = writer.prepare("INSERT INTO t(v) VALUES (-1)").unwrap();
@@ -549,7 +549,7 @@ impl BenchDb {
     fn open(io: Arc<MemoryIO>, path: String) -> Self {
         let db = Database::open_file(io.clone(), &path, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let bench = Self { io, path, db, conn };
         // A database that is MVCC already stays MVCC.

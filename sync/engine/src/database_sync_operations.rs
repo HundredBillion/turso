@@ -3414,7 +3414,7 @@ pub async fn checkpoint_wal_file<Ctx>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
@@ -6710,7 +6710,9 @@ mod tests {
             )
             .unwrap();
             let conn = db
-                .connect(turso_core::ConnectOpts::new())
+                .connect(turso_core::ConnectOpts::new(
+                    turso_core::SessionRole::Superuser,
+                ))
                 .unwrap();
             conn.execute("CREATE TABLE items(value TEXT)").unwrap();
             conn.execute("INSERT INTO items VALUES ('current page')")
@@ -6790,7 +6792,9 @@ mod tests {
                 )
                 .unwrap();
                 let conn = db
-                    .connect(turso_core::ConnectOpts::new())
+                    .connect(turso_core::ConnectOpts::new(
+                        turso_core::SessionRole::Superuser,
+                    ))
                     .unwrap();
                 let rows = conn
                     .prepare("SELECT value FROM items")

@@ -70,6 +70,7 @@ pub fn multiprocess_platform_io() -> anyhow::Result<Arc<dyn IO>> {
 }
 pub use io::{IOFaultConfig, SimulatorIO};
 pub use operations::{FiberState, OpContext, OpResult, Operation, TxMode};
+use turso_core::SessionRole;
 use yield_injection::{SimulatorYieldInjector, fiber_yield_seed};
 
 struct InstalledYieldInjector<'a> {
@@ -782,7 +783,7 @@ impl Whopper {
         };
 
         let bootstrap_conn = match db.connect(
-            ConnectOpts::new().with_encryption_key(
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                 encryption_opts
                     .as_ref()
                     .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
@@ -1738,7 +1739,7 @@ impl Whopper {
         for i in 0..self.max_connections {
             let conn = db
                 .connect(
-                    ConnectOpts::new().with_encryption_key(
+                    ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                         self.encryption_opts
                             .as_ref()
                             .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))

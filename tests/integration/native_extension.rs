@@ -6,6 +6,7 @@ use turso_core::dialect::{Dialect, ScalarFuncContext};
 use turso_core::function::ExternalFunc;
 use turso_core::namespace::NamespaceId;
 use turso_core::native_ext::*;
+use turso_core::security::roles::SessionRole;
 use turso_core::sync::{Arc, Mutex};
 use turso_core::types::{AggContext, ExternalAggState, IOCompletions, IOResultOr};
 use turso_core::{
@@ -422,7 +423,7 @@ fn native_scalar_receives_each_executing_connection() {
     );
     let other = conn
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(x)").unwrap();
     conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
@@ -459,14 +460,14 @@ fn native_scalar_connection_context_survives_io_and_helper_queries() {
     let first = plain
         .db
         .connect_with_context(
-            turso_core::ConnectOpts::new(),
+            turso_core::ConnectOpts::new(SessionRole::Superuser),
             context.clone(),
         )
         .unwrap();
     let second = plain
         .db
         .connect_with_context(
-            turso_core::ConnectOpts::new(),
+            turso_core::ConnectOpts::new(SessionRole::Superuser),
             Arc::new(AtomicI64::new(19)),
         )
         .unwrap();
@@ -735,7 +736,7 @@ fn native_scalar_helper_queries_release_nested_trigger_state_on_cancellation() {
                 conn.execute("INSERT INTO audit VALUES (504)").unwrap();
                 let other = conn
                     .db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap();
                 for table in ["parent", "child"] {
                     assert!(other
@@ -1135,7 +1136,7 @@ fn scalar_calls_resume_independently_and_create_once() {
     let mut first = conn.prepare("SELECT delayed(7, 3)").unwrap();
     let other = conn
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut second = other.prepare("SELECT delayed(2, 9)").unwrap();
     assert!(matches!(first.step().unwrap(), StepResult::IO));
@@ -1361,7 +1362,7 @@ fn aggregates_resume_steps_and_finalization_for_each_group() {
     assert_eq!(created.load(Ordering::SeqCst), 4);
     let other = conn
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     other.set_vdbe_trace(true);
     let mut empty = other.prepare("SELECT weighted(3, 7) WHERE 0").unwrap();
@@ -1729,7 +1730,7 @@ fn native_table_functions_survive_mvcc_schema_refresh_and_other_connection_ddl()
         );
         let other = conn
             .db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         other.execute("CREATE TABLE unrelated(value)").unwrap();
         stmt.reset().unwrap();
@@ -1782,7 +1783,7 @@ fn native_table_function_views_survive_checkpoint_and_reopen() {
         {
             let db = open();
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             if mvcc {
                 conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
@@ -1799,7 +1800,7 @@ fn native_table_function_views_survive_checkpoint_and_reopen() {
         }
         let db = open();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         assert_eq!(columns(&conn), expected_columns);
         let mut stmt = conn
@@ -2302,7 +2303,7 @@ fn c_extensions_still_execute_with_native_registration() {
     );
     let other = conn
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         other
@@ -2417,7 +2418,7 @@ fn c_and_native_tables_share_cursor_dispatch() {
 fn connection(options: OpenOptions) -> Arc<Connection> {
     Database::open(Arc::new(MemoryIO::new()), ":memory:", options)
         .unwrap()
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 

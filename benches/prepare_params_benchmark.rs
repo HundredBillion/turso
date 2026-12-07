@@ -43,7 +43,7 @@ fn open_with_table() -> (Arc<Database>, Arc<turso_core::Connection>) {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut stmt = conn
         .query(

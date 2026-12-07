@@ -1,6 +1,7 @@
 use super::*;
 use crate::database::remove_file_from_database_registry;
 use crate::dialect::cannot_parse::DialectThatCannotParse;
+use crate::security::roles::SessionRole;
 use crate::storage::pager::test_writes::{commit_new_pages, commit_user_version};
 use crate::sync::atomic::Ordering;
 use std::process::Command;
@@ -303,7 +304,7 @@ fn database_open_rebuilds_from_disk_scan_when_exclusive_shm_snapshot_is_stale() 
 
     let db_a = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn_a = db_a
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     commit_new_pages(&conn_a, 1);
     commit_user_version(&conn_a, 1);
@@ -331,7 +332,7 @@ fn database_open_rebuilds_from_disk_scan_when_exclusive_shm_snapshot_is_stale() 
     );
 
     let conn_b = db_b
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(read_header(&conn_b), header_before);
 }
@@ -345,7 +346,7 @@ fn database_open_reuses_trusted_tshm_snapshot_without_disk_scan_when_no_backfill
 
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     commit_new_pages(&conn, 1);
     commit_user_version(&conn, 1);
@@ -396,7 +397,7 @@ fn database_open_reuses_trusted_tshm_snapshot_without_disk_scan_when_no_backfill
     );
 
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(read_header(&reopened_conn), header_before);
 }
@@ -412,7 +413,7 @@ fn database_open_rebuilds_from_disk_scan_after_partial_checkpoint_without_backfi
 
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     commit_new_pages(&conn, 32);
@@ -466,7 +467,7 @@ fn database_open_rebuilds_from_disk_scan_after_partial_checkpoint_without_backfi
     );
 
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         read_header(&reopened_conn),
@@ -486,7 +487,7 @@ fn database_open_rebuilds_from_disk_scan_after_wal_append_invalidates_backfill_p
 
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     commit_new_pages(&conn, 32);
@@ -533,7 +534,7 @@ fn database_open_rebuilds_from_disk_scan_after_wal_append_invalidates_backfill_p
     );
 
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         read_header(&reopened_conn),
@@ -553,7 +554,7 @@ fn database_open_rebuilds_from_disk_scan_after_db_header_mismatch_invalidates_ba
 
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     commit_new_pages(&conn, 32);
@@ -603,7 +604,7 @@ fn database_open_rebuilds_from_disk_scan_after_db_header_mismatch_invalidates_ba
     );
 
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         read_header(&reopened_conn),
@@ -650,7 +651,7 @@ fn multiprocess_shm_hold_read_tx_child_process() {
     );
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let pager = conn.pager.load();
     let wal = pager.wal.as_ref().unwrap();
@@ -673,7 +674,7 @@ fn subprocess_readonly_child_reader_blocks_restart_and_truncate_checkpoints() {
 
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     commit_new_pages(&conn, 32);
@@ -762,7 +763,7 @@ fn subprocess_readonly_disk_scan_child_reader_stays_in_shared_coordination() {
 
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     commit_new_pages(&conn, 32);
@@ -819,7 +820,7 @@ fn subprocess_readonly_disk_scan_child_reader_stays_in_shared_coordination() {
 
     let reopened = open_multiprocess_db(io, db_path_str).unwrap();
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let restart_err = reopened_conn
@@ -861,7 +862,7 @@ fn subprocess_readonly_disk_scan_child_reader_stays_in_shared_coordination() {
 
     let reopened = open_multiprocess_db(multiprocess_test_io(), db_path_str).unwrap();
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let checkpoint = reopened_conn
         .checkpoint(CheckpointMode::Truncate {
@@ -889,7 +890,7 @@ fn subprocess_database_truncate_checkpoint_reclaims_dead_child_reader_slot() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     commit_new_pages(&conn, 1);
     commit_user_version(&conn, 1);
@@ -975,7 +976,7 @@ fn subprocess_database_truncate_checkpoint_reclaims_dead_child_reader_slot() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let reopened = open_multiprocess_db(io, db_path_str).unwrap();
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         read_header(&reopened_conn),
@@ -995,7 +996,7 @@ fn database_open_reopen_with_live_child_reader_does_not_clobber_authority() {
 
     let db = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.wal_auto_actions_disable();
     commit_new_pages(&conn, 32);
@@ -1070,7 +1071,7 @@ fn database_open_reopen_with_live_child_reader_does_not_clobber_authority() {
     );
 
     let reopened_conn = reopened
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(
         read_header(&reopened_conn),
@@ -1090,7 +1091,7 @@ fn database_open_rebuilds_from_disk_scan_when_shared_frame_index_overflowed() {
 
     let db_a = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn_a = db_a
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     commit_new_pages(&conn_a, 1);
     commit_user_version(&conn_a, 1);
@@ -1151,7 +1152,7 @@ fn database_open_rebuilds_from_disk_scan_when_shared_frame_index_overflowed() {
     );
 
     let conn_b = db_b
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(read_header(&conn_b), header_before);
 }
@@ -1212,7 +1213,7 @@ fn reopen_after_wal_lost_frames(file_name: &str, mark_overflowed: bool, keep_fir
 
     let db_a = open_multiprocess_db(io.clone(), db_path_str).unwrap();
     let conn_a = db_a
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     commit_new_pages(&conn_a, 1);
     commit_user_version(&conn_a, 1);
@@ -1260,7 +1261,7 @@ fn reopen_after_wal_lost_frames(file_name: &str, mark_overflowed: bool, keep_fir
 
     let db_b = open_multiprocess_db(io, db_path_str).unwrap();
     let conn_b = db_b
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     assert_eq!(wal_max_frame(&conn_b), expected_frames);
     assert_eq!(read_header(&conn_b), expected_header);
@@ -1282,7 +1283,7 @@ fn multiprocess_dead_writer_child_process() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path.to_str().unwrap()).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     match role.as_str() {
         "spill" => {
@@ -1322,7 +1323,7 @@ fn new_writer_after_killed_writer_with_uncommitted_frames_commits() {
     let io: Arc<dyn IO> = multiprocess_test_io();
     let db = open_multiprocess_db(io, db_path_str).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     commit_new_pages(&conn, 1);
     let header_before = read_header(&conn);

@@ -75,7 +75,7 @@ fn setup_limbo_with_sync(temp_dir: &TempDir, schema: &str, sync_on: bool) -> Arc
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, db_path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Set synchronous mode
@@ -163,7 +163,7 @@ fn bench_index_impact(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_limbo(&temp_dir, schema);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(BenchmarkId::new("limbo", name), |b| {
@@ -242,7 +242,7 @@ fn bench_transaction_size(criterion: &mut Criterion) {
             "CREATE TABLE test (id INTEGER PRIMARY KEY, data TEXT)",
         );
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(BenchmarkId::new("limbo", format!("{tx_size}_rows")), |b| {
@@ -349,7 +349,7 @@ fn bench_key_pattern(criterion: &mut Criterion) {
         "CREATE TABLE test (id INTEGER PRIMARY KEY, data TEXT)",
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     group.bench_function(BenchmarkId::new("limbo", "sequential_keys"), |b| {
@@ -376,7 +376,7 @@ fn bench_key_pattern(criterion: &mut Criterion) {
         "CREATE TABLE test (id INTEGER PRIMARY KEY, data TEXT)",
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     group.bench_function(BenchmarkId::new("limbo", "random_keys"), |b| {
@@ -492,7 +492,7 @@ fn bench_update_performance(criterion: &mut Criterion) {
         "CREATE TABLE test (id INTEGER PRIMARY KEY, data TEXT)",
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Insert initial data
@@ -562,7 +562,7 @@ fn bench_delete_performance(criterion: &mut Criterion) {
         "CREATE TABLE test (id INTEGER PRIMARY KEY, data TEXT)",
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     group.bench_function(BenchmarkId::new("limbo", "range_delete"), |b| {
@@ -635,7 +635,7 @@ fn bench_delete_performance(criterion: &mut Criterion) {
         false,
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE clear_target (id INTEGER PRIMARY KEY, data TEXT, bucket INTEGER)")
         .unwrap();
@@ -733,7 +733,7 @@ fn bench_large_transaction_commit(criterion: &mut Criterion) {
             "CREATE TABLE test (id INTEGER PRIMARY KEY, data TEXT, val INTEGER)",
         );
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(
@@ -827,7 +827,7 @@ fn bench_fsync_overhead(criterion: &mut Criterion) {
         true,
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     group.bench_function(BenchmarkId::new("limbo", "sync_FULL"), |b| {
@@ -855,7 +855,7 @@ fn bench_fsync_overhead(criterion: &mut Criterion) {
         false,
     );
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     group.bench_function(BenchmarkId::new("limbo", "sync_OFF"), |b| {

@@ -290,7 +290,7 @@ fn open_without_mvcc(path: &Path) -> Arc<Connection> {
             .db_opts(turso_core::DatabaseOpts::new().with_views(true)),
     )
     .unwrap();
-    db.connect(turso_core::ConnectOpts::new())
+    db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -304,7 +304,7 @@ fn open_through_the_engine(path: &Path, mvcc: bool) -> Arc<Connection> {
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc)),
     )
     .unwrap();
-    db.connect(turso_core::ConnectOpts::new())
+    db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 

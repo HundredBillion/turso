@@ -239,7 +239,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y)")
             .unwrap();

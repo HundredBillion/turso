@@ -6584,7 +6584,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn seek_rowid(
         &self,
         start: RowID,
@@ -9435,7 +9435,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     pub(crate) fn replace_readonly_log_file(&self, file: Arc<dyn File>) -> Result<Arc<dyn File>> {
         self.storage.replace_readonly_file(file)
     }
-
 
     pub fn get_logical_log_file(&self) -> Arc<dyn File> {
         self.storage.get_logical_log_file()

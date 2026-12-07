@@ -132,6 +132,7 @@ impl dyn Dialect {
             .schema_builder(enable_custom_types)?
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
+            .foreign_key_order(self.foreign_key_order())
             .build())
     }
 }
@@ -261,8 +262,8 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Starts the schema a database of this dialect has before its objects
-    /// are read from the file. The default has the catalog tables and
-    /// built-in types that every dialect has. A dialect with catalog tables
+    /// are read from the file. The default has the catalog tables that
+    /// every dialect has. A dialect with catalog tables
     /// of its own adds them to the default (constructed with
     /// [`crate::VirtualTable::new_internal`], which requires no connection).
     ///
@@ -320,7 +321,7 @@ pub trait Dialect: Send + Sync + 'static {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
 
-    /// Whether this dialect needs the custom-type machinery (DECODE/ENCODE,
+    /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
     /// returns true so its databases never open with the machinery off.
@@ -572,6 +573,30 @@ pub trait Dialect: Send + Sync + 'static {
         &[]
     }
 
+    /// The order in which the foreign keys that reference a row apply to it
+    /// when a statement deletes the row or changes its key. The order decides
+    /// the result when one key has `RESTRICT` and the action of another key
+    /// removes the reference.
+    ///
+    /// SQLite puts each key that it reads from the schema at the front of
+    /// the list of the keys of the parent table, so the newest key comes
+    /// first. PostgreSQL fires the triggers of the keys in the order in which
+    /// the keys were created.
+    fn foreign_key_order(&self) -> ForeignKeyOrder {
+        ForeignKeyOrder::NewestFirst
+    }
+
+    /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
+    /// before the row is deleted or updated and before the action of any
+    /// other key runs, when a child row references the old key.
+    ///
+    /// In SQLite, RESTRICT is one step in [Dialect::foreign_key_order]. It
+    /// runs after the row is deleted or updated, and fails only if a child
+    /// row still references the old key at its turn.
+    fn checks_restrict_before_actions(&self) -> bool {
+        false
+    }
+
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
     ///
@@ -793,9 +818,8 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
-    /// values are decoded before the error is raised. SQLite's messages name
-    /// only the columns, so no decode runs, and a DECODE that fails cannot
-    /// replace the constraint error.
+    /// values are written with their OUTPUT before the error is raised.
+    /// SQLite's messages name only the columns, so no OUTPUT runs.
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
@@ -837,6 +861,12 @@ pub trait Dialect: Send + Sync + 'static {
     fn json_contains_function(&self) -> Option<&'static str> {
         None
     }
+
+    /// The type of the expression `expr`. The answer is final: the dialect
+    /// has no type to fall back on, and types the sub-expressions of `expr`
+    /// itself through `typer`. `expr` has no parentheses, unary plus or
+    /// COLLATE around it.
+    fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper) -> ExprType;
 
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
@@ -1020,6 +1050,12 @@ pub struct OperatorFunction {
     pub result: ast::Type,
 }
 
+pub use crate::translate::alter::literal_default_value;
+pub use crate::translate::expr::expr_type::{
+    array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
+    same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+};
+
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
@@ -1062,6 +1098,8 @@ pub enum OperandType {
         ty: EngineType,
         array_dimensions: u32,
     },
+    /// A record, such as the row of a table.
+    Record,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
     /// A value that nothing declares a type for: NULL, a subquery, or a value
     /// read from a column of a table that is not STRICT.
@@ -1150,7 +1188,7 @@ impl TypeRef {
     /// written with.
     pub fn name(&self) -> &str {
         match &self.identity {
-            TypeIdentity::Registered(type_def) => &type_def.name,
+            TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
         }
     }
@@ -1205,6 +1243,16 @@ pub enum ResultAliases {
     AnyName,
 }
 
+/// The order in which the foreign keys that reference a row apply to it. A
+/// key is newer than another key when its table was created later, or when it
+/// comes later in the definition of the same table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyOrder {
+    /// The newest key comes first, as in SQLite.
+    NewestFirst,
+    /// The oldest key comes first, as in PostgreSQL.
+    OldestFirst,
+}
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
 /// constraint that names the dropped column. A `REFERENCES` clause in the
 /// definition of the column always goes away with the column.

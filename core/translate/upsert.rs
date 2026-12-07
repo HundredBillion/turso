@@ -18,12 +18,11 @@ use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
-use crate::translate::expand::CteScope;
 use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
     affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
-    fire_fk_update_actions,
+    fire_fk_update_actions, has_post_update_fk_steps,
 };
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
@@ -46,7 +45,7 @@ use crate::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
         expr::{
-            bind_names_and_subqueries, emit_constraint_values_decode, emit_table_column,
+            bind_names_and_subqueries, emit_constraint_values_output, emit_table_column,
             translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
         },
         insert::Insertion,
@@ -162,12 +161,12 @@ pub enum ResolvedUpsertTarget {
 /// like the other names of the INSERT, so they see the table by `alias` when
 /// the INSERT has one. The keys and the WHERE of each index are bound to the
 /// same table, so that the bound expressions can be compared.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn resolve_upsert_target(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     resolver: &Resolver,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     namespace: NamespaceRef,
     table: &Table,
     alias: Option<&ast::Name>,
@@ -208,8 +207,7 @@ pub fn resolve_upsert_target(
     let target_query = QueryBindContext::default();
     let scope = BindScope {
         query: Some(&target_query),
-        ctes,
-        ..BindScope::default()
+        ..*scope
     };
     let mut bound = Vec::new();
     for expr in target_exprs {
@@ -317,20 +315,20 @@ pub struct BoundDoUpdate {
 /// so an unqualified name looks in it too, but only after the target, which
 /// has the same columns. So, as in SQLite's resolve.c lookupName
 /// (NC_UUpsert), only a qualified name reads `excluded`, and an INSERT alias
-/// named `excluded` hides it. `ctes` are the CTEs of the INSERT.
+/// named `excluded` hides it. `scope` is the root scope of the INSERT.
 ///
 /// Then plans `returning`, the RETURNING clause as written, for this arm
 /// against `insert_tables`. SQLite codes the RETURNING clause again at each
 /// place that writes a row (trigger.c codeReturningTrigger, which
 /// sqlite3Update calls for each DO UPDATE arm), with new cursors each time.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn bind_do_update(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     insert_tables: &mut TableReferences,
     table_alias: Option<&str>,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     sets: &mut [ast::Set],
     where_clause: Option<&mut ast::Expr>,
     mut returning: Vec<ast::ResultColumn>,
@@ -376,9 +374,8 @@ pub fn bind_do_update(
     let set_scope = BindScope {
         clause: SubqueryOrigin::DmlSet,
         query: Some(&query),
-        ctes,
         pseudo_tables: &pseudo_tables,
-        ..BindScope::default()
+        ..*scope
     };
     let mut subqueries = vec![];
     for set in sets.iter_mut() {
@@ -427,7 +424,7 @@ pub fn bind_do_update(
         connection,
         insert_tables,
         &mut returning,
-        ctes,
+        scope,
     )?;
     Ok(BoundDoUpdate {
         tables,
@@ -461,7 +458,7 @@ pub fn bind_do_update(
 /// Semantics reference: https://sqlite.org/lang_upsert.html
 /// Column references in the DO UPDATE expressions refer to the original
 /// (unchanged) row. To refer to would-be inserted values, use `excluded.x`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
@@ -538,71 +535,11 @@ pub fn emit_upsert(
         extra_amount: num_cols - 1,
     });
 
-    // For STRICT tables with custom types, values loaded from disk (current_start)
-    // are in encoded form. We need decoded copies so that:
-    // - WHERE clause expressions see user-facing values (Bug 13)
-    // - SET expressions referencing t1.column see user-facing values
-    // - excluded.column references also see decoded values (Bug 7)
-    // current_start itself stays encoded for trigger OLD registers and before_start.
-    // After SET evaluation, we encode ALL columns in new_start before writing to disk.
-    let (decoded_current_start, excluded_decoded_start) = if let Some(bt) = table.btree() {
-        if bt.is_strict {
-            // Create decoded copy of current_start for WHERE/SET expressions
-            let decoded_current = program.alloc_registers(num_cols);
-            program.emit_insn(Insn::Copy {
-                src_reg: current_start,
-                dst_reg: decoded_current,
-                extra_amount: num_cols - 1,
-            });
-            crate::translate::expr::emit_custom_type_decode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                decoded_current,
-                None,
-                &layout,
-            )?;
-            // Decode new_start in-place (was copied from encoded current_start;
-            // after SET applies decoded values, we encode ALL columns)
-            crate::translate::expr::emit_custom_type_decode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                new_start,
-                None,
-                &layout,
-            )?;
-            // Create decoded copies of excluded (insertion) registers so that
-            // excluded.column references see user-facing values
-            let decoded_excluded = program.alloc_registers(num_cols);
-            program.emit_insn(Insn::Copy {
-                src_reg: insertion.first_col_register(),
-                dst_reg: decoded_excluded,
-                extra_amount: num_cols - 1,
-            });
-            crate::translate::expr::emit_custom_type_decode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                decoded_excluded,
-                None,
-                &layout,
-            )?;
-            (Some(decoded_current), Some(decoded_excluded))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-
-    // For WHERE and SET, use decoded_current_start if available (STRICT with custom types),
-    // otherwise fall back to current_start (already decoded or non-custom-type).
-    let expr_current_start = decoded_current_start.unwrap_or(current_start);
+    let expr_current_start = current_start;
 
     // The DO UPDATE expressions read the conflicting row and `excluded` from
     // registers.
-    let excluded_start = excluded_decoded_start.unwrap_or_else(|| insertion.first_col_register());
+    let excluded_start = insertion.first_col_register();
     let rows_in_registers = [
         RowInRegisters {
             table: do_update.tables.joined_tables()[0].internal_id,
@@ -916,12 +853,7 @@ pub fn emit_upsert(
         _ => crate::alloc::vec![],
     };
     let has_parent_fk_checks = !affected_parent_fks.is_empty();
-    let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
-        matches!(
-            fk.fk.on_update,
-            ast::RefAct::Cascade | ast::RefAct::SetNull | ast::RefAct::SetDefault
-        )
-    });
+    let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
     let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = table_btree {
         let relevant_before_update_triggers = get_triggers_including_temp(
             resolver,
@@ -952,7 +884,6 @@ pub fn emit_upsert(
             let trigger_ctx = TriggerContext::new(
                 btree_table.clone(),
                 Some(new_registers),
-                DmlRowForm::Stored,
                 Some(old_registers.clone()),
             )
             .with_override_conflict(ast::ResolveType::Abort);
@@ -1328,7 +1259,7 @@ pub fn emit_upsert(
                 let description = format_unique_violation_desc(&bt, idx_meta);
                 let regs: Vec<usize> = (0..k).map(|i| ins + i).collect();
                 let mut constraint_info = ConstraintInfo::unique_index(&bt, idx_meta, regs);
-                emit_constraint_values_decode(program, resolver, &bt, &mut constraint_info)?;
+                emit_constraint_values_output(program, resolver, &bt, &mut constraint_info)?;
                 let err_code = constraint_info.kind.sqlite_extended_result_code();
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
@@ -1599,8 +1530,8 @@ pub fn emit_upsert(
         }
     }
 
-    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) for parent-side updates.
-    // This must be done after the update is complete but before AFTER triggers.
+    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) and per-turn RESTRICT checks
+    // for parent-side updates. This must be done after the update is complete but before AFTER triggers.
     if let Some(bt) = table.btree() {
         if has_parent_fk_actions {
             fire_fk_update_actions(
@@ -1657,14 +1588,9 @@ pub fn emit_upsert(
 
             // In UPSERT DO UPDATE context, trigger's INSERT/UPDATE OR IGNORE/REPLACE
             // clauses should not suppress errors. Override conflict resolution to Abort.
-            // NEW values are encoded at this point; fire_trigger will decode them.
-            let trigger_ctx_after = TriggerContext::new(
-                btree_table,
-                Some(new_registers_after),
-                DmlRowForm::Stored,
-                Some(old_regs),
-            )
-            .with_override_conflict(ast::ResolveType::Abort);
+            let trigger_ctx_after =
+                TriggerContext::new(btree_table, Some(new_registers_after), Some(old_regs))
+                    .with_override_conflict(ast::ResolveType::Abort);
 
             // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body.
             let after_trigger_done = program.allocate_label();
@@ -1726,7 +1652,6 @@ fn with_rows_in_registers(
                 table: table_id,
             }),
             rowid_reg,
-            false,
         );
         for (i, (column, reg)) in layout
             .row_registers(table.columns(), columns_start, rowid_reg)
@@ -1738,7 +1663,7 @@ fn with_rows_in_registers(
                 column: i,
                 is_rowid_alias: column.is_rowid_alias(),
             };
-            resolver.cache_expr_reg(Cow::Owned(expr), reg, false);
+            resolver.cache_expr_reg(Cow::Owned(expr), reg);
             if !keeps_collation && !column.is_rowid_alias() {
                 let mut register_column =
                     RegisterColumn::table_column(column, is_strict, resolver.schema());
@@ -1935,7 +1860,7 @@ fn eval_partial_pred_for_row_image(
     Ok(Some(r))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_upsert_expr_index_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,

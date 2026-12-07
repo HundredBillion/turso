@@ -69,7 +69,7 @@ fn group_commit_pragma_needs_mvcc() {
     let io = Arc::new(turso_core::io::MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let err = conn
@@ -165,7 +165,7 @@ fn batched_records_survive_a_restart() {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     let conn = shared
-                        .connect(ConnectOpts::new())
+                        .connect(ConnectOpts::new(SessionRole::Superuser))
                         .unwrap();
                     for round in 0..rounds {
                         let pk = (round * WRITERS + writer) as i64;
@@ -668,7 +668,7 @@ fn failed_log_tx_for_dropped_waiter_does_not_stall_later_commits() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
         conn.close().unwrap();
@@ -692,7 +692,7 @@ fn failed_log_tx_for_dropped_waiter_does_not_stall_later_commits() {
     .unwrap();
 
     let setup = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     setup
         .execute("PRAGMA mvcc_checkpoint_threshold = -1")
@@ -704,10 +704,10 @@ fn failed_log_tx_for_dropped_waiter_does_not_stall_later_commits() {
     setup.close().unwrap();
 
     let waiter = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let leader = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     waiter.execute("BEGIN CONCURRENT").unwrap();
     leader.execute("BEGIN CONCURRENT").unwrap();
@@ -745,7 +745,7 @@ fn failed_log_tx_for_dropped_waiter_does_not_stall_later_commits() {
     drop(commit_leader);
 
     let later = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     later.execute("BEGIN CONCURRENT").unwrap();
     later.execute("INSERT INTO t VALUES (3, 1)").unwrap();
@@ -794,7 +794,7 @@ fn prepare_group_commit(
     let io = Arc::new(SyncCountingIo::default());
     let db = Database::open_file(io.clone(), path, Arc::new(SqliteDialect)).unwrap();
     let leader = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     leader.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     leader
@@ -804,7 +804,7 @@ fn prepare_group_commit(
         .execute("PRAGMA mvcc_checkpoint_threshold = -1")
         .unwrap();
     let waiter = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     leader.set_sync_mode(leader_sync);
     waiter.set_sync_mode(SyncMode::Full);

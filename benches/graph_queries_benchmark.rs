@@ -38,12 +38,12 @@ fn bench_graph_queries(criterion: &mut Criterion) {
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io.clone(), DB_PATH, Arc::new(SqliteDialect)).unwrap();
     let limbo_conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let db_analyzed = Database::open_file(io, DB_PATH_ANALYZED, Arc::new(SqliteDialect)).unwrap();
     let limbo_conn_analyzed = db_analyzed
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let queries = [

@@ -57,7 +57,7 @@ fn setup_limbo(temp_dir: &TempDir, stmts: &[&str]) -> Arc<Database> {
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, db_path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let mut stmt = conn.query("PRAGMA synchronous = OFF").unwrap().unwrap();
@@ -116,7 +116,7 @@ fn bench_multirow_insert_with_trigger(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_limbo(&temp_dir, stmts);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(
@@ -218,7 +218,7 @@ fn bench_wide_table_sparse_trigger(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_limbo(&temp_dir, &stmts);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(
@@ -348,7 +348,7 @@ fn bench_multiple_triggers(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_limbo(&temp_dir, &stmts);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(
@@ -442,7 +442,7 @@ fn bench_trigger_overhead(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_limbo(&temp_dir, stmts);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(BenchmarkId::new("limbo", label), |b| {
@@ -532,7 +532,7 @@ fn bench_before_trigger(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_limbo(&temp_dir, stmts);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         group.bench_function(

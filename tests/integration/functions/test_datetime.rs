@@ -67,7 +67,7 @@ fn current_time_comes_from_the_io_clock() {
     });
     let db = Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let rows: Vec<(String, String, String, String, f64, String)> = conn.exec_rows(
@@ -122,7 +122,7 @@ fn current_time_does_not_change_within_one_step() {
     });
     let db = Database::open_file(io.clone(), ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let rows: Vec<(i64, i64, String, String)> = conn.exec_rows(
@@ -174,7 +174,7 @@ fn exec_row_in_zone(tz: &str, sql: &str) -> Vec<String> {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let mut stmt = conn.prepare(&sql).unwrap();
         let mut row = Vec::new();

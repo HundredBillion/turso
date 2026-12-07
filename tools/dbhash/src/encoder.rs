@@ -227,7 +227,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let rows = conn
             .prepare("SELECT 1e999 - 1e999")

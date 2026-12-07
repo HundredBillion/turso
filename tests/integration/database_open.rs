@@ -714,7 +714,7 @@ fn page_codec_identity_must_match_cached_database() {
     let db = open_with_page_codec(io.clone(), path, first_codec);
 
     let err = match db
-        .connect(ConnectOpts::new().with_page_codec(different_codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(different_codec.clone()))
     {
         Ok(_) => panic!("a cached codec-backed database must reject a different codec"),
         Err(err) => err,
@@ -826,7 +826,7 @@ fn cached_page_codec_database_requires_codec_at_connection_time() {
     let _db = open_with_page_codec(io.clone(), path, codec.clone());
     let db = open_with_page_codec(io.clone(), path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     conn.execute("create table test(id integer primary key)")
         .unwrap();
@@ -867,7 +867,7 @@ fn authenticated_wal_import_uses_the_target_page_codec() {
         source_codec.clone(),
     );
     let source_conn = source
-        .connect(ConnectOpts::new().with_page_codec(source_codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(source_codec))
         .unwrap();
     source_conn
         .execute("CREATE TABLE test(value TEXT)")
@@ -881,7 +881,7 @@ fn authenticated_wal_import_uses_the_target_page_codec() {
         target_codec.clone(),
     );
     let importer = target
-        .connect(ConnectOpts::new().with_page_codec(target_codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(target_codec.clone()))
         .unwrap();
     importer.execute("CREATE TABLE old(value)").unwrap();
     importer
@@ -923,7 +923,7 @@ fn authenticated_wal_import_uses_the_target_page_codec() {
     drop((importer, target));
     let target = open_with_page_codec(io, target_path.to_str().unwrap(), target_codec.clone());
     let connection = target
-        .connect(ConnectOpts::new().with_page_codec(target_codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(target_codec))
         .unwrap();
     let rows = connection
         .prepare("SELECT value FROM test")
@@ -955,7 +955,7 @@ fn page_codec_transaction_recovers_after_wal_encode_failure() {
     });
     let db = open_with_page_codec(io.clone(), path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     conn.execute("create table test(id integer primary key, value text)")
         .unwrap();
@@ -976,7 +976,7 @@ fn page_codec_transaction_recovers_after_wal_encode_failure() {
 
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 1);
 }
@@ -1000,7 +1000,7 @@ fn page_codec_pager_read_recovers_after_decode_failure() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute(
             "create table test(id integer primary key, value text);
@@ -1012,7 +1012,7 @@ fn page_codec_pager_read_recovers_after_decode_failure() {
 
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     failures.database_decode_page.store(2, Ordering::Relaxed);
     let err = try_count_test_rows(&conn).unwrap_err();
@@ -1023,7 +1023,7 @@ fn page_codec_pager_read_recovers_after_decode_failure() {
 
     assert_eq!(try_count_test_rows(&conn).unwrap(), 1);
     let second = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(try_count_test_rows(&second).unwrap(), 1);
 }
@@ -1045,7 +1045,7 @@ fn page_codec_checkpoint_recovers_after_backfill_transform_failures() {
     });
     let db = open_with_page_codec(io.clone(), path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     conn.execute(
         "create table test(id integer primary key, value text);
@@ -1079,7 +1079,7 @@ fn page_codec_checkpoint_recovers_after_backfill_transform_failures() {
 
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 2);
 }
@@ -1099,7 +1099,7 @@ fn page_codec_reopen_requires_recoverable_bootstrap_header() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute(
             "create table test(id integer primary key, value text);
@@ -1125,7 +1125,7 @@ fn page_codec_rejects_mvcc_mode() {
     let codec: Arc<dyn PageCodec> = Arc::new(IdentityPageCodec);
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
 
     let err = conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap_err();
@@ -1152,7 +1152,7 @@ fn plaintext_database_rejects_page_codec_connection() {
     .unwrap();
 
     let err = match db.connect(
-        ConnectOpts::new().with_page_codec(Arc::new(IdentityPageCodec)),
+        ConnectOpts::new(SessionRole::Superuser).with_page_codec(Arc::new(IdentityPageCodec)),
     ) {
         Ok(_) => panic!("plaintext databases must reject external page codecs"),
         Err(err) => err,
@@ -1171,7 +1171,7 @@ fn page_codec_database_rejects_codecless_connection() {
     let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
     let db = open_with_page_codec(io, path, Arc::new(IdentityPageCodec));
 
-    let err = match db.connect(ConnectOpts::new()) {
+    let err = match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
         Ok(_) => panic!("codec-backed databases must reject codec-less connections"),
         Err(err) => err,
     };
@@ -1195,7 +1195,7 @@ fn page_codec_reopen_rejects_mismatched_reserved_space() {
     {
         let db = open_with_page_codec(io.clone(), path, initial_codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(initial_codec))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(initial_codec))
             .unwrap();
         conn.execute("create table test(id integer primary key)")
             .unwrap();
@@ -1226,7 +1226,7 @@ fn page_codec_reopen_rejects_invalid_header_layout() {
         let db = open_with_page_codec(io.clone(), path, Arc::new(IdentityPageCodec));
         let conn = db
             .connect(
-                ConnectOpts::new()
+                ConnectOpts::new(SessionRole::Superuser)
                     .with_page_codec(Arc::new(IdentityPageCodec)),
             )
             .unwrap();
@@ -1286,7 +1286,7 @@ fn page_codec_connection_rejects_builtin_encryption_settings() {
     let codec: Arc<dyn PageCodec> = Arc::new(IdentityPageCodec);
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
 
     let err = conn
@@ -1319,7 +1319,7 @@ fn page_codec_vacuum_preserves_encoded_database() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     conn.execute(
         "create table test(id integer primary key, value text);
@@ -1334,7 +1334,7 @@ fn page_codec_vacuum_preserves_encoded_database() {
     assert_ne!(&std::fs::read(path).unwrap()[..16], b"SQLite format 3\0");
     let reopened = open_with_page_codec(io, path, codec.clone());
     let conn = reopened
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 2);
 }
@@ -1359,7 +1359,7 @@ fn page_codec_vacuum_into_preserves_encoded_database() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     conn.execute(
         "create table test(id integer primary key, value text);
@@ -1373,7 +1373,7 @@ fn page_codec_vacuum_into_preserves_encoded_database() {
     assert_ne!(&raw_output[..16], b"SQLite format 3\0");
     let output = open_with_page_codec(io, output_path.to_str().unwrap(), codec.clone());
     let output_conn = output
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&output_conn), 1);
 }
@@ -1400,7 +1400,7 @@ fn page_codec_vacuum_into_refuses_built_in_encryption() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     conn.execute(
         "create table test(id integer primary key, value text);
@@ -1440,7 +1440,7 @@ fn page_codec_connection_uses_plain_internal_temp_database() {
     });
     let db = open_with_page_codec(io.clone(), path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     conn.execute(
         "create table test(id integer primary key, value text);
@@ -1465,7 +1465,7 @@ fn page_codec_connection_uses_plain_internal_temp_database() {
 
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 1);
 }
@@ -1485,10 +1485,10 @@ fn page_codec_connections_preserve_old_reader_snapshot_during_checkpoint() {
     };
     let db = open_with_page_codec(io.clone(), path, codec());
     let writer = db
-        .connect(ConnectOpts::new().with_page_codec(codec()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec()))
         .unwrap();
     let old_reader = db
-        .connect(ConnectOpts::new().with_page_codec(codec()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec()))
         .unwrap();
     writer
         .execute(
@@ -1505,7 +1505,7 @@ fn page_codec_connections_preserve_old_reader_snapshot_during_checkpoint() {
     assert_eq!(count_test_rows(&old_reader), 1);
 
     let new_reader = db
-        .connect(ConnectOpts::new().with_page_codec(codec()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec()))
         .unwrap();
     assert_eq!(count_test_rows(&new_reader), 2);
     let passive = writer
@@ -1526,7 +1526,7 @@ fn page_codec_connections_preserve_old_reader_snapshot_during_checkpoint() {
 
     let db = open_with_page_codec(io, path, codec());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec()))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 2);
 }
@@ -1546,7 +1546,7 @@ fn page_codec_accepts_minimum_usable_space_boundary() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute("PRAGMA page_size = 512").unwrap();
         assert_eq!(conn.get_page_size().get(), 512);
@@ -1560,7 +1560,7 @@ fn page_codec_accepts_minimum_usable_space_boundary() {
 
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(conn.get_page_size().get(), 512);
     assert_eq!(count_test_rows(&conn), 1);
@@ -1581,7 +1581,7 @@ fn page_codec_reserved_tail_detects_persistent_page_corruption() {
     {
         let db = open_with_page_codec(io.clone(), path_str, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute("PRAGMA page_size = 512").unwrap();
         conn.execute(
@@ -1610,7 +1610,7 @@ fn page_codec_reserved_tail_detects_persistent_page_corruption() {
     {
         let db = open_with_page_codec(io.clone(), path_str, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         let err = try_count_test_rows(&conn).unwrap_err();
         assert!(matches!(
@@ -1627,7 +1627,7 @@ fn page_codec_reserved_tail_detects_persistent_page_corruption() {
 
     let db = open_with_page_codec(io, path_str, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 1);
 }
@@ -1647,7 +1647,7 @@ fn page_codec_reopens_checkpointed_database_read_only() {
     {
         let db = open_with_page_codec(io.clone(), path_str, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute(
             "create table test(id integer primary key, value text);
@@ -1667,7 +1667,7 @@ fn page_codec_reopens_checkpointed_database_read_only() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 1);
     drop(conn);
@@ -1696,7 +1696,7 @@ fn page_codec_attach_is_rejected() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     let err = conn
         .execute(format!("ATTACH '{aux_path}' AS aux"))
@@ -1720,7 +1720,7 @@ fn page_codec_rejects_reserved_space_mutation() {
     });
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
 
     let err = conn.set_reserved_bytes(0).unwrap_err();
@@ -1745,7 +1745,7 @@ fn page_codec_rejects_page_size_incompatible_with_reserved_space() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         // 512 - 33 = 479 usable bytes < 480: must be rejected up front,
         // otherwise the engine creates a database it refuses to reopen.
@@ -1762,7 +1762,7 @@ fn page_codec_rejects_page_size_incompatible_with_reserved_space() {
 
     let reopened = open_with_page_codec(io, path, codec.clone());
     let conn = reopened
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 1);
 }
@@ -1784,7 +1784,7 @@ fn page_codec_checkpoint_decodes_database_page1_for_identity() {
     });
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
     conn.execute(
@@ -1827,7 +1827,7 @@ fn page_codec_checkpoint_recovers_after_page1_decode_failure() {
     });
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
     conn.execute(
@@ -1875,7 +1875,7 @@ fn pragma_checkpoint_codec_error_releases_checkpoint_lock() {
     });
     let db = open_with_page_codec(io, path, codec.clone());
     let writer = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     writer.wal_auto_actions_disable();
     writer.execute("PRAGMA journal_mode = 'wal'").unwrap();
@@ -1902,7 +1902,7 @@ fn pragma_checkpoint_codec_error_releases_checkpoint_lock() {
     );
 
     let first = db
-        .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
         .unwrap();
     assert!(first.get_pager().wal().is_some());
     fail_wal_page2_decode.store(true, Ordering::Relaxed);
@@ -1911,7 +1911,7 @@ fn pragma_checkpoint_codec_error_releases_checkpoint_lock() {
     assert!(!fail_wal_page2_decode.load(Ordering::Relaxed));
 
     let second = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert!(second.get_pager().wal().is_some());
     let other_connection_retry = passive_checkpoint_busy(&second);
@@ -1938,7 +1938,7 @@ fn page_codec_round_trips_wal_and_checkpointed_database_with_bootstrap_header() 
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
         conn.execute(
@@ -1972,7 +1972,7 @@ fn page_codec_round_trips_wal_and_checkpointed_database_with_bootstrap_header() 
 
     let reopened = open_with_page_codec(io, path, codec.clone());
     let conn = reopened
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 3);
 }
@@ -1989,7 +1989,7 @@ fn page_codec_reopens_live_wal_then_checkpointed_database() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'wal'").unwrap();
         conn.execute(
@@ -2008,7 +2008,7 @@ fn page_codec_reopens_live_wal_then_checkpointed_database() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         assert_eq!(count_test_rows(&conn), 3);
         let checkpoint = conn.checkpoint(turso_core::CheckpointMode::Full).unwrap();
@@ -2019,7 +2019,7 @@ fn page_codec_reopens_live_wal_then_checkpointed_database() {
     }
     let db = open_with_page_codec(io, path, codec.clone());
     let conn = db
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     assert_eq!(count_test_rows(&conn), 3);
 }
@@ -2045,7 +2045,7 @@ fn page_codec_rejects_database_already_in_mvcc_mode() {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
     }
@@ -2074,7 +2074,7 @@ fn page_codec_rejects_database_already_in_mvcc_mode() {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    db.connect(ConnectOpts::new())
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 }
 
@@ -2090,7 +2090,7 @@ fn location_page_codec_round_trips_wal_checkpoint_and_overflow_pages() {
     {
         let db = open_with_page_codec(io.clone(), path, codec.clone());
         let conn = db
-            .connect(ConnectOpts::new().with_page_codec(codec.clone()))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec.clone()))
             .unwrap();
         conn.execute(
             "create table test(id integer primary key, value blob);
@@ -2108,7 +2108,7 @@ fn location_page_codec_round_trips_wal_checkpoint_and_overflow_pages() {
     assert_ne!(&raw_database[..16], b"SQLite format 3\0");
     let reopened = open_with_page_codec(io, path, codec.clone());
     let conn = reopened
-        .connect(ConnectOpts::new().with_page_codec(codec))
+        .connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))
         .unwrap();
     let mut values: Vec<(i64, String)> = Vec::new();
     conn.prepare("select length(value), hex(substr(value, 1, 8)) from test order by id")
@@ -2214,7 +2214,7 @@ mod explicit_page_size {
                     let key = encrypted.then(|| EncryptionKey::new_256([1; 32]));
                     let db = Database::open(io.clone(), path, options.clone().page_size(actual))?;
                     let owner = db.connect(
-                        ConnectOpts::new().with_encryption_key(key.clone()),
+                        ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key.clone()),
                     )?;
                     if initialized {
                         owner.execute("CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO test VALUES (1, 'preserved')")?;
@@ -2234,7 +2234,7 @@ mod explicit_page_size {
                             let reopened = open(io.clone(), path, matching, api)?;
                             assert!(Arc::ptr_eq(&db, &reopened), "{api:?} missed the cache");
                             let reader = reopened.connect(
-                                ConnectOpts::new()
+                                ConnectOpts::new(SessionRole::Superuser)
                                     .with_encryption_key(key.clone()),
                             )?;
                             assert_eq!(reader.get_page_size(), actual);
@@ -2286,7 +2286,7 @@ mod explicit_page_size {
                 {
                     let db = Database::open(io.clone(), path, options.clone().page_size(actual))?;
                     let owner = db.connect(
-                        ConnectOpts::new().with_encryption_key(key.clone()),
+                        ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key.clone()),
                     )?;
                     owner.execute("CREATE TABLE test(id INTEGER PRIMARY KEY, value TEXT); INSERT INTO test VALUES (1, 'preserved')")?;
                     owner.checkpoint(turso_core::CheckpointMode::Truncate {
@@ -2335,7 +2335,7 @@ mod explicit_page_size {
                         }
                         let reopened = open(io.clone(), path, matching, api)?;
                         let reader = reopened.connect(
-                            ConnectOpts::new()
+                            ConnectOpts::new(SessionRole::Superuser)
                                 .with_encryption_key(key.clone()),
                         )?;
                         assert_eq!(reader.get_page_size(), actual);
@@ -2426,7 +2426,7 @@ fn databases_opened_at_once_each_see_their_own_table_info() {
                     )
                     .unwrap();
                     let conn = db
-                        .connect(ConnectOpts::new())
+                        .connect(ConnectOpts::new(SessionRole::Superuser))
                         .unwrap();
                     let columns: Vec<String> = (0..=thread % 3)
                         .map(|column| format!("c{thread}_{database}_{column}"))

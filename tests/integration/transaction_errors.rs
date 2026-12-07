@@ -22,7 +22,7 @@ fn memory_database(mvcc: bool) -> Arc<Database> {
 
 fn memory_connection(mvcc: bool) -> Arc<turso_core::Connection> {
     memory_database(mvcc)
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -286,10 +286,10 @@ fn mvcc_checkpoint_activity_does_not_disturb_a_failing_transaction() {
     // measured against its own write set, not the shared pager.
     let db = memory_database(true);
     let conn1 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let conn2 = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn1
         .execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")

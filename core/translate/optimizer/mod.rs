@@ -35,9 +35,7 @@ use crate::{
         },
         insert::ROWID_COLUMN,
         optimizer::{
-            access_method::{
-                find_best_access_method_for_join_order, AccessMethod, AccessMethodParams,
-            },
+            access_method::{AccessMethod, AccessMethodParams, AccessMethodSearch},
             constraints::{
                 ConstraintUseCandidate, RangeConstraintRef, SeekRangeConstraint, TableConstraints,
             },
@@ -68,7 +66,7 @@ use constraints::{
     add_implied_column_equalities, constraints_from_where_clause, partial_index,
     partial_index_predicate_terms, table_constraints_from_where_clause, Constraint,
 };
-use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
+use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost, TableRows};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
     CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
@@ -107,8 +105,7 @@ impl AvailableIndexes {
         let indexes_by_table_id: HashMap<TableInternalId, VecDeque<Arc<Index>>> = table_references
             .joined_tables()
             .iter()
-            .filter(|jt| matches!(jt.table, Table::BTree(_) | Table::Virtual(_))) // only b-tree tables can have indexes
-            .filter(|jt| jt.btree().is_none_or(|btree| btree.has_rowid))
+            .filter(|jt| Self::table_can_have_indexes(jt))
             .filter_map(|jt| {
                 let indexes: VecDeque<_> =
                     resolver.with_schema(jt.namespace.database_id, |schema| {
@@ -127,6 +124,13 @@ impl AvailableIndexes {
         Self {
             indexes_by_table_id,
         }
+    }
+
+    /// Whether the planner uses the indexes of `table`. Only b-tree tables and
+    /// virtual tables can have indexes, and not a b-tree table without rowid.
+    fn table_can_have_indexes(table: &JoinedTable) -> bool {
+        matches!(table.table, Table::BTree(_) | Table::Virtual(_))
+            && table.btree().is_none_or(|btree| btree.has_rowid)
     }
 
     pub(crate) fn indexes_for_table(
@@ -255,18 +259,15 @@ pub(crate) fn plan_index_method_predicate<'a>(
     table_references: &'a TableReferences,
     resolver: &Resolver,
 ) -> Option<(&'a JoinedTable, IndexMethodQuery)> {
-    let available_indexes = AvailableIndexes::for_table_references(resolver, table_references);
+    // The condition emitter asks this for each WHERE term, and most tables
+    // have no index method. So this reads only the index methods of each
+    // table, and not all the indexes of all the tables as
+    // [AvailableIndexes::for_table_references] does.
     for table in table_references.joined_tables() {
-        let Some(indexes) = available_indexes.indexes_for_table(table.internal_id) else {
-            continue;
-        };
-        for index in indexes {
+        for index in &index_method_indexes(table, resolver) {
             let Some(module) = &index.index_method else {
-                continue;
+                unreachable!("the filter keeps only the indexes with an index method");
             };
-            if index.is_backing_btree_index() {
-                continue;
-            }
             for (pattern_idx, pattern) in module.definition().patterns.iter().enumerate() {
                 let Some(matched) = try_match_index_method_pattern(
                     pattern,
@@ -299,8 +300,36 @@ pub(crate) fn plan_index_method_predicate<'a>(
     None
 }
 
+/// Whether a table of `table_references` has an index that
+/// [plan_index_method_predicate] can use.
+pub(crate) fn any_table_has_index_method(
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> bool {
+    table_references
+        .joined_tables()
+        .iter()
+        .any(|table| !index_method_indexes(table, resolver).is_empty())
+}
+
+/// The indexes of `table` that have an index method, without the B-tree
+/// indexes that back them, in the order of the schema. These are the indexes
+/// of [AvailableIndexes::for_table_references] that have an index method.
+fn index_method_indexes(table: &JoinedTable, resolver: &Resolver) -> Vec<Arc<Index>> {
+    if !AvailableIndexes::table_can_have_indexes(table) {
+        return Vec::new();
+    }
+    resolver.with_schema(table.namespace.database_id, |schema| {
+        schema
+            .indices_including_backing(table.namespace.id, &table.table.legacy_name())
+            .filter(|index| index.index_method.is_some() && !index.is_backing_btree_index())
+            .cloned()
+            .collect()
+    })
+}
+
 /// Try to match an index method pattern against a query's clauses.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn try_match_index_method_pattern(
     pattern: &ast::Select,
     table: &JoinedTable,
@@ -537,7 +566,7 @@ fn sorted_arguments_from_parameters(parameters: &HashMap<i32, ast::Expr>) -> Vec
 /// Collect index method candidates for all tables that have custom index methods.
 /// This function performs pattern matching but does NOT apply the operations,
 /// allowing the DP join ordering algorithm to consider index methods as candidates.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn collect_index_method_candidates(
     table_references: &TableReferences,
     available_indexes: &AvailableIndexes,
@@ -1916,7 +1945,7 @@ fn build_update_write_set_plan(program: &mut ProgramBuilder, plan: &mut UpdatePl
 /// writes a row with `result_columns` to a new scratch table with
 /// `columns` for each row that `where_clause` keeps, with the rowid of
 /// `target` as the key. `skip_null_key` skips a row whose key is NULL.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn write_set_plan(
     program: &mut ProgramBuilder,
     scratch_table_id: TableInternalId,
@@ -2139,7 +2168,7 @@ fn optimize_plan_for_calls(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn optimize_table_access_with_custom_modules(
     result_columns: &mut [ResultSetColumn],
     table_references: &mut TableReferences,
@@ -2694,7 +2723,7 @@ fn keep_index_hint_candidates(
 }
 
 /// Choose table reads and write them into the query plan.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn optimize_table_access(
     schema: &Schema,
     resolver: &Resolver,
@@ -2742,7 +2771,7 @@ fn optimize_table_access(
 }
 
 /// Find the best table reads without writing them into table operations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn find_table_access_plan(
     schema: &Schema,
     resolver: &Resolver,
@@ -2962,6 +2991,13 @@ fn find_table_access_plan(
         cost_limit,
         allow_automatic_index: resolver.automatic_index,
         resolver,
+        schema,
+        analyze_stats: &schema.analyze_stats,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
     };
 
     let Some(best_join_order_result) = compute_best_join_order_with_context(
@@ -2971,14 +3007,7 @@ fn find_table_access_plan(
         &constraints_per_table,
         &base_table_rows,
         &mut access_methods_arena,
-        where_clause,
-        subqueries,
         &index_method_candidates,
-        params,
-        &schema.analyze_stats,
-        available_indexes,
-        table_references,
-        schema,
     )?
     else {
         return Ok(None);
@@ -3054,7 +3083,7 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn plan_unmatched_right_rows(
     resolver: &Resolver,
     table_references: &TableReferences,
@@ -3183,33 +3212,33 @@ fn plan_unmatched_right_rows(
         let base_row_count = base_table_rows[table_index];
         // This read runs once. It does not set the final result order, and no
         // other query form supplies a cost limit for this read.
-        let Some(access_method) = find_best_access_method_for_join_order(
-            unmatched_table,
-            &constraints_for_unmatched_rows,
-            &left_tables,
-            &join_prefix,
-            JoinPlanningContext {
+        let search = AccessMethodSearch {
+            planning_context: &JoinPlanningContext {
                 maybe_order_target: None,
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,
                 resolver,
+                schema,
+                analyze_stats: &schema.analyze_stats,
+                available_indexes,
+                table_references: &tables_for_unmatched_rows,
+                subqueries,
+                where_clause: &where_clause_for_unmatched_rows,
+                params,
             },
-            &where_clause_for_unmatched_rows,
+            rhs_table: unmatched_table,
+            rhs_constraints: &constraints_for_unmatched_rows,
+            lhs_mask: &left_tables,
+            join_order: &join_prefix,
             // The result subroutine evaluates all WHERE terms after matching.
-            &[],
-            available_indexes,
-            &tables_for_unmatched_rows,
-            subqueries,
-            schema,
-            &schema.analyze_stats,
-            1.0,
-            base_row_count,
-            params,
+            ready_where: &[],
+            input_cardinality: 1.0,
+            table_rows: TableRows::new(base_row_count, params),
             // This read is planned once, so there is no work to share.
-            None,
-        )?
-        else {
+            multi_index_work: None,
+        };
+        let Some(access_method) = search.find_best_access_method()? else {
             // The rowid candidate, or the INDEXED BY candidate, can always scan the table.
             return Err(LimboError::InternalError(
                 "the unmatched-row read found no access method".to_string(),
@@ -4005,7 +4034,7 @@ fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_vtab_scan_op(
     where_clause: &mut [WhereTerm],
     table_constraints: &TableConstraints,

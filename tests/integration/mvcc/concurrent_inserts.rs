@@ -29,7 +29,7 @@ fn test_non_overlapping_concurrent_inserts() {
         std::thread::spawn(move || {
             let conn = db
                 .get_db()
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mvcc_store = db.get_db().get_mv_store().clone().unwrap();
             for _ in 0..iterations {
@@ -100,7 +100,7 @@ fn test_non_overlapping_concurrent_inserts() {
         std::thread::spawn(move || {
             let conn = db
                 .get_db()
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mvcc_store = db.get_db().get_mv_store().clone().unwrap();
             for _ in 0..iterations {
@@ -187,7 +187,7 @@ fn test_overlapping_concurrent_inserts_read_your_writes() {
         std::thread::spawn(move || {
             let conn = db
                 .get_db()
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             let mvcc_store = db.get_db().get_mv_store().clone().unwrap();
             let mut failed_upserts = 0;

@@ -29,7 +29,7 @@ fn concurrent_view_expansion_is_not_spuriously_circular() {
             let failed = failed.clone();
             std::thread::spawn(move || {
                 let conn = db
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap();
                 for _ in 0..5000 {
                     if let Err(e) = conn.prepare("SELECT id FROM v") {

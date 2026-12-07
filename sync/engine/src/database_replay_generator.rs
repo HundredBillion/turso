@@ -1307,7 +1307,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         for stmt in ddl {
             conn.execute(stmt).unwrap();
@@ -1476,7 +1476,7 @@ mod tests {
         )
         .unwrap();
         let generator = DatabaseReplayGenerator::new(
-            db.connect(ConnectOpts::new())
+            db.connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap(),
             DatabaseReplaySessionOpts {
                 use_implicit_rowid: false,
@@ -1522,7 +1522,7 @@ mod tests {
         )
         .unwrap();
         let generator = DatabaseReplayGenerator::new(
-            db.connect(ConnectOpts::new())
+            db.connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap(),
             DatabaseReplaySessionOpts {
                 use_implicit_rowid: false,

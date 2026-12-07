@@ -4818,15 +4818,14 @@ impl Wal for WalFile {
             { "shared_page_size": shared_page_size, "page_size": page_sz.get() }
         );
 
-        // Prepare write buffers and bookkeeping
+        // Prepare write buffers. The batch gets consecutive frame ids from
+        // `first_frame_id` on, in the order of `pages`.
         let mut iovecs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
-        let mut page_frame_and_checksum: Vec<(PageRef, u64, (u32, u32))> =
-            Vec::with_capacity(pages.len());
         let page_transform = self.io_ctx.read().page_transform().clone();
 
+        let first_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
         // Rolling checksum input to each frame build
-        let mut next_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
-        let mut rolling_checksum = if next_frame_id == 1 {
+        let mut rolling_checksum = if first_frame_id == 1 {
             (header.checksum_1, header.checksum_2)
         } else {
             self.last_checksum()
@@ -4849,21 +4848,14 @@ impl Wal for WalFile {
                 &page_transform,
             )?;
             iovecs.push(frame_bytes);
-
-            // (page, assigned_frame_id, cumulative_checksum_at_this_frame)
-            page_frame_and_checksum.push((page.clone(), next_frame_id, new_checksum));
-
-            // Advance for the next frame
             rolling_checksum = new_checksum;
-            next_frame_id += 1;
         }
 
-        let first_frame_id = self.max_frame.load(Ordering::Acquire) + 1;
         let start_off = self.frame_offset(first_frame_id);
+        let frame_count = pages.len() as u64;
 
         // single completion for the whole batch
         let total_len: i32 = iovecs.iter().map(|b| b.len() as i32).sum();
-        let page_frame_for_cb = page_frame_and_checksum.clone();
         // Make the frames readable only once the write is durable. `find_frame`
         // (reads) and `iter_latest_frames` (checkpoint) resolve a page->frame
         // only through the frame cache, so populating it here — from the write
@@ -4882,9 +4874,9 @@ impl Wal for WalFile {
                 { "bytes_written": bytes_written, "expected": total_len }
             );
 
-            for (page, fid, _csum) in &page_frame_for_cb {
-                page.set_wal_tag(*fid, epoch);
-                coordination.cache_frame(page.get().id() as u64, *fid);
+            for (page, fid) in pages.iter().zip(first_frame_id..) {
+                page.set_wal_tag(fid, epoch);
+                coordination.cache_frame(page.get().id() as u64, fid);
             }
         };
 
@@ -4912,10 +4904,11 @@ impl Wal for WalFile {
         // by the caller's state machine (spill: `SpillState::WritingToWal`;
         // cacheflush: the collected completions). A synchronous drain would
         // deadlock a caller that drives I/O from a single-threaded event loop.
-        if let Some((_, last_frame_id, last_checksum)) = page_frame_and_checksum.last() {
+        if frame_count > 0 {
             self.dirty.store(true, Ordering::Release);
-            self.set_last_checksum(*last_checksum);
-            self.max_frame.store(*last_frame_id, Ordering::Release);
+            self.set_last_checksum(rolling_checksum);
+            self.max_frame
+                .store(first_frame_id + frame_count - 1, Ordering::Release);
         }
 
         Ok(c)
@@ -6361,6 +6354,7 @@ pub mod test {
         WalSnapshot, NO_LOCK_HELD,
     };
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::security::roles::SessionRole;
     #[cfg(host_shared_wal)]
     use crate::storage::shared_wal_coordination::{
         MappedSharedWalCoordination, SharedWalCoordinationHeader, SharedWalCoordinationOpenMode,
@@ -6607,11 +6601,11 @@ pub mod test {
         )
         .unwrap();
         let writer = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         commit_txns(&writer, 21);
         let reader = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let reader_pager = reader.pager.load();
         reader_pager.begin_read_tx().unwrap();
@@ -9291,7 +9285,7 @@ pub mod test {
         let wal_path = path.path().join("test.db-wal");
         let wal_path_str = wal_path.to_str().unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.wal_auto_actions_disable();
         commit_txns(&conn, 9);
@@ -9379,7 +9373,7 @@ pub mod test {
         let wal_path = path.path().join("test.db-wal");
         let wal_path_str = wal_path.to_str().unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.wal_auto_actions_disable();
         commit_txns(&conn, 9);
@@ -10420,7 +10414,7 @@ pub mod test {
         let walpath = path.path().join("test.db-wal");
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         commit_txns(&conn, 21);
         let IOResult::Done(completions) = conn.pager.load().cacheflush().unwrap() else {
@@ -10505,7 +10499,7 @@ pub mod test {
         let wal_shared = db.shared_wal.clone();
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         commit_txns(&conn, 11);
         // Checkpoint with restart
@@ -10542,7 +10536,7 @@ pub mod test {
         let wal_shared = db.shared_wal.clone();
 
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         commit_txns(&conn, 11);
 
@@ -10587,10 +10581,10 @@ pub mod test {
     fn test_wal_readlock0_optimization_behavior() {
         let (db, _path) = get_database();
         let conn1 = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let conn2 = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         commit_txns(&conn1, 6);

@@ -68,7 +68,7 @@ impl DatabaseScopeContext {
 }
 
 impl<'a> CatalogContext<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
@@ -474,9 +474,7 @@ impl<'a> CatalogContext<'a> {
     }
 
     fn namespace_has_index(schema: &Schema, namespace: NamespaceId, index_name: &str) -> bool {
-        schema
-            .indexes(namespace)
-            .any(|index| index.name.eq_ignore_ascii_case(index_name))
+        schema.get_index_by_name(namespace, index_name).is_some()
     }
 
     pub(crate) fn resolve_existing_trigger(

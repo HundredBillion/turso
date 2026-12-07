@@ -1379,7 +1379,6 @@ impl EmitWindow {
             t_ctx.resolver.cache_expr_reg(
                 std::borrow::Cow::Borrowed(func.current_expr()),
                 reg_acc_result_start + i,
-                false,
             );
         }
 
@@ -1394,11 +1393,9 @@ impl EmitWindow {
         )?;
         let reg_col_start = program.alloc_registers(expressions_referencing_subquery.len());
         for (i, (expr, _)) in expressions_referencing_subquery.iter().enumerate() {
-            t_ctx.resolver.cache_expr_reg(
-                std::borrow::Cow::Borrowed(expr),
-                reg_col_start + i,
-                false,
-            );
+            t_ctx
+                .resolver
+                .cache_expr_reg(std::borrow::Cow::Borrowed(expr), reg_col_start + i);
         }
 
         t_ctx.meta_window = Some(Box::new(WindowMetadata {
@@ -2657,7 +2654,7 @@ fn emit_range_cmp(
 /// Descending order subtracts the offset and flips `op` instead.
 /// Non-numeric values skip the arithmetic, and an explicit NULLS
 /// FIRST/LAST is handled first. Mirrors SQLite's `windowCodeRangeTest`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_window_range_test(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
@@ -2953,9 +2950,11 @@ fn range_type(ty: &ExprType) -> RangeType {
             | BuiltinType::Any,
         ) => RangeType::Sqlite(RangeOffsets::None),
         ExprType::Custom { type_def, .. } => RangeType::Custom(declared_range_offsets(type_def)),
-        ExprType::Array { .. } | ExprType::Unknown | ExprType::NotKnownYet | ExprType::RowValue => {
-            RangeType::Custom(RangeOffsets::None)
-        }
+        ExprType::Array { .. }
+        | ExprType::Unknown
+        | ExprType::NotKnownYet
+        | ExprType::RowValue
+        | ExprType::Record { .. } => RangeType::Custom(RangeOffsets::None),
     }
 }
 
@@ -3383,11 +3382,9 @@ fn emit_window_arg_from_cursor(
                     dest: value_reg,
                     default: None,
                 });
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(node.clone()),
-                    value_reg,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(node.clone()), value_reg);
                 return Ok(WalkControl::SkipChildren);
             }
             Ok(WalkControl::Continue)
@@ -3403,7 +3400,7 @@ fn emit_window_arg_from_cursor(
     }
     t_ctx
         .resolver
-        .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest, false);
+        .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest);
     Ok(())
 }
 

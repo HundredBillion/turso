@@ -45,7 +45,7 @@ fn test_committed_wal_survives_power_loss_before_first_checkpoint() {
     {
         let db = Database::open_file(io.clone(), &db_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         limbo_exec_rows(&conn, "PRAGMA synchronous=FULL");
         limbo_exec_rows(&conn, "CREATE TABLE t(x)");
@@ -76,7 +76,7 @@ fn test_committed_wal_survives_power_loss_before_first_checkpoint() {
     let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, &db_path_str, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     // All 10 committed, fsync-acknowledged transactions must come back from
     // the WAL after a crash before the first checkpoint.
@@ -105,7 +105,7 @@ fn test_page1_is_durable_in_main_file_before_first_wal_commit() {
     {
         let db = Database::open_file(io.clone(), &db_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         limbo_exec_rows(&conn, "PRAGMA synchronous=FULL");
         limbo_exec_rows(&conn, "CREATE TABLE t(x)");
@@ -161,7 +161,7 @@ fn test_orphan_wal_of_an_empty_database_is_discarded_like_sqlite() {
         let db =
             Database::open_file(io.clone(), &source_path_str, Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         limbo_exec_rows(&conn, "PRAGMA synchronous=FULL");
         limbo_exec_rows(&conn, "CREATE TABLE t(x)");
@@ -192,7 +192,7 @@ fn test_orphan_wal_of_an_empty_database_is_discarded_like_sqlite() {
     let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, &turso_db_path, Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let rows = limbo_exec_rows(&conn, "SELECT count(*) FROM sqlite_schema");
     assert_eq!(
@@ -223,7 +223,7 @@ fn test_orphan_wal_of_an_empty_database_is_discarded_like_sqlite() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let rows = limbo_exec_rows(&conn, "SELECT count(*) FROM sqlite_schema");
     assert_eq!(

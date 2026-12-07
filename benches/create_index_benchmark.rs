@@ -114,7 +114,7 @@ fn open_turso(temp_dir: &TempDir) -> (Arc<Database>, Arc<turso_core::Connection>
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, db_path.to_str().unwrap(), Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     exec_turso(&conn, &db, "PRAGMA journal_mode = 'mvcc'");
     exec_turso(&conn, &db, "PRAGMA mvcc_checkpoint_threshold = -1");

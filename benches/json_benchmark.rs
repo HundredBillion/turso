@@ -30,7 +30,7 @@ fn bench(criterion: &mut Criterion) {
     let db =
         Database::open_file(io, "../testing/system/testing.db", Arc::new(SqliteDialect)).unwrap();
     let limbo_conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Benchmark JSONB with different payload sizes
@@ -504,7 +504,7 @@ fn bench_sequential_jsonb(criterion: &mut Criterion) {
     let db =
         Database::open_file(io, "../testing/system/testing.db", Arc::new(SqliteDialect)).unwrap();
     let limbo_conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Select a subset of JSON payloads to use in the sequential test
@@ -666,7 +666,7 @@ fn bench_json_patch(criterion: &mut Criterion) {
     let db =
         Database::open_file(io, "../testing/system/testing.db", Arc::new(SqliteDialect)).unwrap();
     let limbo_conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let json_patch_cases = [
@@ -1057,7 +1057,7 @@ fn bench_json_functions(criterion: &mut Criterion) {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     seed_json_docs(&conn);
 
@@ -1133,7 +1133,7 @@ fn bench_json_scan(criterion: &mut Criterion) {
         let io = Arc::new(MemoryIO::new());
         let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         load_scan_docs(&db, &conn, &docs);
         let sqlite_conn = enable_rusqlite.then(|| load_sqlite_scan_docs(&docs));

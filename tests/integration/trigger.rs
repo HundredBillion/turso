@@ -2270,7 +2270,7 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
     let io = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     conn.execute("CREATE TABLE ref(x);").unwrap();

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 use turso_core::ast::{Cmd, Stmt};
 use turso_core::{
-    ConnectOpts, Connection, Database, DatabaseOpts, Numeric, OpenFlags,
+    ConnectOpts, Connection, Database, DatabaseOpts, Numeric, OpenFlags, SessionRole,
     Value as DbValue, IO,
 };
 use turso_parser::parser::Parser;
@@ -608,7 +608,7 @@ impl TursoMcpServer {
                 None,
                 Arc::new(SqliteDialect),
             ) {
-                Ok((io, db)) => match db.connect(ConnectOpts::new()) {
+                Ok((io, db)) => match db.connect(ConnectOpts::new(SessionRole::Superuser)) {
                     Ok(c) => (io, c),
                     Err(e) => return Err(format!("Failed to connect to database '{shown}': {e}")),
                 },
@@ -1019,7 +1019,7 @@ mod tests {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let server = TursoMcpServer::new(
             conn,

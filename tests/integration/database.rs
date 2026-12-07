@@ -39,7 +39,7 @@ fn test_database_rename_registry_stale() {
     .unwrap();
 
     let conn_a = db_a
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn_a.execute("CREATE TABLE t(x INTEGER)").unwrap();
     conn_a.execute("INSERT INTO t VALUES (42)").unwrap();
@@ -74,7 +74,7 @@ fn test_database_rename_registry_stale() {
 
     // 5. The new A.db should be empty — querying table 't' should fail.
     let conn_a2 = db_a2
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     // A new database at A.db has no table `t`. Before the fix,
     // DATABASE_MANAGER returned the stale Database after the rename.
@@ -843,7 +843,7 @@ fn test_sdk_close_finalizes_leaked_statements() {
 
     // 7. The new A.db should be empty — table 't' should NOT exist.
     let conn_a2 = db_a2
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let result = conn_a2.execute("SELECT x FROM t");
     assert!(
@@ -874,7 +874,7 @@ fn test_database_open_with_options() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(x INTEGER)").unwrap();
     conn.execute("INSERT INTO t VALUES (1)").unwrap();
@@ -898,6 +898,7 @@ fn test_open_async_resolves_default_storage() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
     let path = tmp_dir.path().join("async-default-storage.db");
     let path = path.to_str().unwrap();
+
     let io: Arc<dyn turso_core::IO + Send> = Arc::new(turso_core::PlatformIO::new().unwrap());
     let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect));
     let mut state = turso_core::OpenDbAsyncState::new();
@@ -907,7 +908,9 @@ fn test_open_async_resolves_default_storage() {
             turso_core::IOResult::IO(_) => io.step().unwrap(),
         }
     };
-    let conn = db.connect(ConnectOpts::new()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     conn.execute("CREATE TABLE t(x)").unwrap();
     conn.execute("INSERT INTO t VALUES (7)").unwrap();
     let rows: Vec<(i64,)> = conn.exec_rows("SELECT x FROM t");
@@ -1033,6 +1036,14 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn type_of(
+            &self,
+            expr: &turso_core::ast::Expr,
+            typer: &turso_core::dialect::ExprTyper,
+        ) -> turso_core::dialect::ExprType {
+            turso_sqlite::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }
@@ -1180,7 +1191,7 @@ fn registered_internal_vtab_is_visible_to_connections() {
     assert_eq!(name, "external_metadata");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut stmt = conn
         .prepare("SELECT key, value FROM external_metadata")
@@ -1226,7 +1237,7 @@ fn registered_internal_vtab_lookup_folds_ascii_only() {
     assert_eq!(name, "External_ΔΥΣ");
 
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let mut stmt = conn.prepare("SELECT key, value FROM external_ΔΥΣ").unwrap();
     let rows = stmt.run_collect_rows().unwrap();

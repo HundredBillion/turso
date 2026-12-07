@@ -1,7 +1,7 @@
 use crate::alloc::{TursoFromIterator, TursoIteratorExt};
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
-    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, DropColumn,
+    AccessStatement, AddColumn, AlterColumn, CatalogCmd, CmdContext, Dialect, DropColumn,
     DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner, RenameColumn, RenameTable,
     RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
@@ -155,7 +155,7 @@ fn default_requires_empty_table(expr: &ast::Expr) -> bool {
     }
 }
 
-pub(crate) fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
+pub fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
     match literal {
         ast::Literal::Numeric(val) => parse_numeric_literal(val),
         ast::Literal::String(s) => Ok(Value::from_text(crate::translate::expr::sanitize_string(s))),
@@ -352,7 +352,6 @@ fn emit_if_table_has_rows(
 
 /// Validate NOT NULL and CHECK constraints for a new or altered column by
 /// scanning each existing row, computing virtual generated columns as needed.
-#[allow(clippy::too_many_arguments)]
 fn emit_column_constraints_validation(
     program: &mut ProgramBuilder,
     table: &BTreeTable,
@@ -1040,24 +1039,11 @@ pub fn translate_alter_table(
             });
             if is_generated {
                 for c in &col_def.constraints {
-                    match &c.constraint {
-                        ast::ColumnConstraint::Generated { expr, .. } => {
-                            // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
-                            crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-                                expr,
-                                &btree,
-                                namespace,
-                                SelfReference::GeneratedColumn,
-                                resolver,
-                            )?;
-                        }
-                        ast::ColumnConstraint::Default(_) => {
-                            return Err(LimboError::ParseError(format!(
-                                "generated column \"{}\" cannot have a DEFAULT value",
-                                col_def.col_name
-                            )));
-                        }
-                        _ => {}
+                    if let ast::ColumnConstraint::Default(_) = &c.constraint {
+                        return Err(LimboError::ParseError(format!(
+                            "generated column \"{}\" cannot have a DEFAULT value",
+                            col_def.col_name
+                        )));
                     }
                 }
             }
@@ -1091,7 +1077,7 @@ pub fn translate_alter_table(
                 ));
             }
 
-            check_column_type(&col_def, table_name, btree.is_strict, resolver.schema())?;
+            check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
             crate::translate::schema::check_default_type(&column, resolver)?;
             let default_type_mismatch = btree.is_strict && strict_default_type_mismatch(&column)?;
             if btree.is_strict {
@@ -1565,7 +1551,7 @@ pub fn translate_alter_table(
                             &definition,
                             table_name,
                             btree.is_strict,
-                            resolver.schema(),
+                            &resolver.catalog,
                         )?;
                         let replacement_column =
                             btree.column_for_alter(column_index, &definition, resolver.schema())?;
@@ -1725,6 +1711,7 @@ pub fn translate_alter_table(
                     column_index,
                     resolver.schema(),
                     resolver.catalog.symbol_table,
+                    resolver.catalog.dialect.as_ref(),
                 )?;
             }
 
@@ -2167,6 +2154,11 @@ pub(crate) fn owned_relation(
 /// Adds the FOREIGN KEY of an inline `REFERENCES` clause on column
 /// `column_name` to `table`. `constraint` must be a
 /// [ast::ColumnConstraint::ForeignKey].
+///
+/// The key comes after the keys of the other columns and before the
+/// `FOREIGN KEY` table constraints, where it is when the schema is read from
+/// the stored SQL again: ADD COLUMN puts the new column before the table
+/// constraints, as SQLite does.
 fn add_column_foreign_key(
     table: &mut BTreeTable,
     column_name: &str,
@@ -2176,9 +2168,19 @@ fn add_column_foreign_key(
     let decl_order = table
         .foreign_keys
         .iter()
+        .filter(|fk| fk.placement == ConstraintPlacement::Column)
         .map(|fk| fk.decl_order)
         .max()
         .map_or(0, |order| order + 1);
+
+    for fk in &mut table.foreign_keys {
+        if fk.decl_order >= decl_order {
+            let mut later = ForeignKey::clone(fk);
+            later.decl_order += 1;
+            *fk = Arc::new(later);
+        }
+    }
+
     let fk = ForeignKey::from_column_constraint(
         column_name,
         constraint,
@@ -2241,6 +2243,7 @@ fn reject_change_of_indexed_column_order(
     column_index: usize,
     schema: &Schema,
     syms: &SymbolTable,
+    dialect: &dyn Dialect,
 ) -> Result<()> {
     let column_name = original_table.columns()[column_index]
         .name
@@ -2271,8 +2274,8 @@ fn reject_change_of_indexed_column_order(
                 let expr = index
                     .bound_key_expr(pos)
                     .expect("expression index column must have an expression");
-                expression_type_ordering(expr, original_table, schema, syms)
-                    != expression_type_ordering(expr, rewritten_table, schema, syms)
+                expression_type_ordering(expr, original_table, schema, syms, dialect)
+                    != expression_type_ordering(expr, rewritten_table, schema, syms, dialect)
             } else {
                 false
             };
@@ -2506,7 +2509,7 @@ fn emit_rewrite_table_indexes(
 ///
 /// `converted_column` is checked and encoded for its type the way INSERT does it. If it
 /// has no source column (a column added by ADD COLUMN), its default is stored instead.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rewrite_table_rows(
     program: &mut ProgramBuilder,
     original_btree: Arc<BTreeTable>,
@@ -2628,11 +2631,11 @@ fn emit_rewrite_table_rows(
 }
 
 /// Convert the stored value of the altered column the same way INSERT
-/// converts a new value: decode it with the old custom type (if any), check it
+/// converts a new value: check it
 /// against the new type, encode it with the new custom type (if any), and check
 /// the encoded value against the storage type. `value_source` is the source of
 /// the value before the conversion.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_strict_column_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2647,14 +2650,6 @@ fn emit_strict_column_conversion(
     column_mask.set(column_index)?;
     let rewritten_table = Arc::new(rewritten_table.clone());
 
-    crate::translate::expr::emit_custom_type_decode_columns(
-        program,
-        resolver,
-        original_table.columns(),
-        start_reg,
-        Some(&column_mask),
-        layout,
-    )?;
     // An array converted to a column that is not an array becomes its text,
     // such as `{1,2}`. A column added by ADD COLUMN is not in the original table.
     let original_column = original_table
@@ -2712,7 +2707,7 @@ fn non_virtual_affinity_str(table: &BTreeTable) -> String {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_rename_virtual_table(
     program: &mut ProgramBuilder,
     vtab: Arc<VirtualTable>,
@@ -2873,7 +2868,7 @@ fn rewrite_trigger_sql_for_table_rename(
 /// Check if a trigger contains qualified references to a specific column in its owning table.
 /// Rewrite trigger SQL to replace old column name with new column name.
 /// This handles old.x, new.x, and unqualified x references.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rewrite_trigger_sql_for_column_rename(
     dialect: &dyn crate::dialect::Dialect,
     trigger_sql: &str,

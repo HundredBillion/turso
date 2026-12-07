@@ -7464,6 +7464,7 @@ mod checkpoint_phase_tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::io::{PlatformIO, IO};
+    use crate::security::roles::SessionRole;
     use crate::storage::pager::test_writes::commit_new_pages;
     use crate::storage::sqlite3_ondisk::DatabaseHeader;
     use crate::storage::wal::CheckpointMode;
@@ -7524,7 +7525,7 @@ mod checkpoint_phase_tests {
         let (db, dir) = open_checkpoint_test_database();
         let db_path = dir.path().join("test.db");
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.wal_auto_actions_disable();
         commit_new_pages(&conn, 32);

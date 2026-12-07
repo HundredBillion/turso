@@ -593,7 +593,7 @@ fn a_role_that_is_not_a_superuser_comments_its_table(db: TempDatabase) {
         .unwrap();
     let alice = Connection::connect_with(
         &db.db,
-        turso_core::ConnectOpts::new().with_role(turso_core::SessionRole::Named("alice".to_string())),
+        turso_core::ConnectOpts::new(turso_core::SessionRole::Named("alice".to_string())),
     )
     .unwrap();
     alice.execute("COMMENT ON TABLE notes IS 'mine'").unwrap();
@@ -626,7 +626,7 @@ fn open_with_io(io: &Arc<dyn turso_core::IO>, path: &str) -> Arc<turso_core::Dat
             io.clone(),
             path,
             &options,
-            turso_core::ConnectOpts::new(),
+            turso_core::ConnectOpts::new(turso_core::SessionRole::Superuser),
         )
         .unwrap()
         {

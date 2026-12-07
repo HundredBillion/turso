@@ -1732,7 +1732,7 @@ mod tests {
         )
         .unwrap();
         let turso_conn = turso_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
 
@@ -1794,7 +1794,7 @@ mod tests {
         )
         .unwrap();
         let turso_conn = turso_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         (turso_conn, rusqlite::Connection::open_in_memory().unwrap())
     }
@@ -2240,7 +2240,7 @@ mod tests {
         )
         .unwrap();
         let turso_conn = turso_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
         let schema = SchemaBuilder::new()
@@ -2296,7 +2296,7 @@ mod tests {
         )
         .unwrap();
         let conn = turso_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         for sql in [
             "CREATE TABLE outer_rows(id INTEGER, key1 INTEGER, amount INTEGER)",
@@ -2451,7 +2451,7 @@ mod tests {
         )
         .unwrap();
         let turso_conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
         let schema = SchemaBuilder::new()

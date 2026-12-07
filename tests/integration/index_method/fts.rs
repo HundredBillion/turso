@@ -21,7 +21,7 @@ fn documents_in_categories() -> Arc<Connection> {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, cat INTEGER)")
         .unwrap();
@@ -81,7 +81,7 @@ fn scored_documents() -> Arc<Connection> {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();

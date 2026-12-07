@@ -57,7 +57,7 @@ pub(crate) fn choose_aggregate_function(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let ast::Expr::FunctionCall {
@@ -95,19 +95,13 @@ pub(crate) fn read_literal_operands(
     tables: Option<&TableReferences>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
-    // The walk visits the call or CASE it has just wrapped in a CAST next, and
-    // the dialect chose that expression already.
-    let mut wrapped = false;
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
-        let chosen_already = std::mem::take(&mut wrapped);
-        let cast_to = if chosen_already {
-            None
-        } else if let ast::Expr::FunctionCall {
+    walk_expr_mut_post(expr, &mut |expr: &mut ast::Expr| -> Result<()> {
+        let cast_to = if let ast::Expr::FunctionCall {
             name,
             args,
             filter_over,
@@ -131,14 +125,6 @@ pub(crate) fn read_literal_operands(
         } else {
             None
         };
-        if let Some(ty) = cast_to {
-            let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
-            *expr = ast::Expr::Cast {
-                expr: Box::new(wrapped_expr),
-                type_name: Some(ty),
-            };
-            wrapped = true;
-        }
         let (mut operands, uses) = operator_uses(expr);
         let mut types = vec![None; operands.len()];
         {
@@ -158,7 +144,14 @@ pub(crate) fn read_literal_operands(
                 type_name: Some(ty),
             };
         }
-        Ok(WalkControl::Continue)
+        if let Some(ty) = cast_to {
+            let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
+            *expr = ast::Expr::Cast {
+                expr: Box::new(wrapped_expr),
+                type_name: Some(ty),
+            };
+        }
+        Ok(())
     })?;
     Ok(())
 }
@@ -250,7 +243,7 @@ pub(crate) fn check_in_subquery_operator(
     rhs_type: ExprType,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.schema().type_registry.is_empty() {
+    if resolver.schema().type_registry().is_empty() {
         return Ok(());
     }
     let lhs_type = type_of(lhs, lhs_env);
@@ -775,7 +768,7 @@ fn decided_operator<'a>(
     expr: &'a ast::Expr,
     env: &TypeEnv,
 ) -> Option<(&'static str, Vec<&'a ast::Expr>)> {
-    if env.schema().type_registry.is_empty() {
+    if env.schema().type_registry().is_empty() {
         return None;
     }
     let (op, operands, known) = match expr {
@@ -900,7 +893,7 @@ impl<'a> Operand<'a> {
     /// The operand's type for an error message: `date`, `integer`, ...
     fn type_name(&self) -> String {
         match (&self.value_type, self.expr_type) {
-            (Some(ty), _) => ty.type_def.name.clone(),
+            (Some(ty), _) => ty.type_def.display_name().to_string(),
             // A value whose type is only known when the statement runs, such as
             // the result of json_extract().
             (
@@ -975,7 +968,8 @@ fn call_for(
     let Some(function) = env.resolve_function(func, signature.args.len())? else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} does not exist",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let encode = signature
@@ -994,13 +988,15 @@ fn call_for(
     if !function.is_deterministic() {
         return Err(LimboError::InternalError(format!(
             "operator {} on type {} must be deterministic",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     }
     let Some(result) = signature.result else {
         return Err(LimboError::InternalError(format!(
             "function {func} for operator {} on type {} has no result type",
-            signature.op, ty.type_def.name
+            signature.op,
+            ty.type_def.display_name()
         )));
     };
     let result = ast::Type {
@@ -1123,13 +1119,15 @@ fn emit_encode(
     if to.encode().is_none() {
         return Err(LimboError::InternalError(format!(
             "type {} has no ENCODE",
-            to.name
+            to.display_name()
         )));
     }
     let resolved = resolver
         .schema()
-        .resolve_type_unchecked(&to.name)?
-        .ok_or_else(|| LimboError::InternalError(format!("type {} does not resolve", to.name)))?;
+        .resolve_type_unchecked(to.stored_name())?
+        .ok_or_else(|| {
+            LimboError::InternalError(format!("type {} does not resolve", to.display_name()))
+        })?;
     program.emit_insn(Insn::Copy {
         src_reg: value_reg,
         dst_reg: dest_reg,

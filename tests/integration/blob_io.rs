@@ -26,7 +26,7 @@ fn fresh_db() -> Arc<Connection> {
 fn fresh_db_with_dialect(dialect: Arc<dyn Dialect>) -> Arc<Connection> {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = Database::open_file(io, ":memory:", dialect).unwrap();
-    db.connect(ConnectOpts::new())
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -41,7 +41,7 @@ fn fresh_db_with_opts(opts: DatabaseOpts) -> Arc<Connection> {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    db.connect(ConnectOpts::new())
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap()
 }
 
@@ -871,6 +871,14 @@ fn blob_boundary_read_write_sweep() {
 struct SecretTableDialect;
 
 impl Dialect for SecretTableDialect {
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "secret-table-test"
     }

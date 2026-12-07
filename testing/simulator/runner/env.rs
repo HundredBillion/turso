@@ -31,6 +31,7 @@ use crate::runner::memory::io::MemorySimIO;
 use crate::runner::swarm;
 const DEFAULT_CACHE_SIZE: usize = 2000;
 use super::cli::SimulatorCLI;
+use turso_core::SessionRole;
 use turso_core::storage::sqlite3_ondisk::PageSize;
 
 /// Pre-create attached DB files with MVCC journal mode so that journal modes
@@ -51,7 +52,7 @@ fn enable_mvcc_on_attached_dbs(
         )
         .unwrap_or_else(|e| panic!("Failed to open aux DB {aux_path:?}: {e}"));
         let aux_conn = aux_db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .expect("Failed to connect to aux DB for MVCC setup");
         aux_conn
             .execute(format!("PRAGMA page_size = {page_size}"))
@@ -1819,7 +1820,7 @@ impl SimulatorEnv {
         // Re-enable MVCC mode if the profile says to use MVCC
         if self.profile.mvcc {
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .expect("Failed to create connection for MVCC setup");
             conn.execute(format!("PRAGMA page_size = {}", self.opts.page_size))
                 .expect("Failed to set the page size before enabling MVCC");
@@ -2071,7 +2072,7 @@ impl SimulatorEnv {
         // Switch to MVCC mode if the profile says to use MVCC
         if profile.mvcc {
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .expect("Failed to create connection for MVCC setup");
             conn.execute(format!("PRAGMA page_size = {}", opts.page_size))
                 .expect("Failed to set the page size before enabling MVCC");
@@ -2127,7 +2128,7 @@ impl SimulatorEnv {
                     .db
                     .as_ref()
                     .expect("db to be Some")
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .expect("Failed to connect to Limbo database");
                 if self.opts.cache_size != DEFAULT_CACHE_SIZE {
                     conn.execute(format!("PRAGMA cache_size = {}", self.opts.cache_size))

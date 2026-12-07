@@ -28,17 +28,16 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, emit_constraint_values_decode, emit_returning_results,
+            bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
             translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
-            build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
-            emit_fk_violation, emit_guarded_fk_decrement, emit_skip_if_any_null,
-            fk_constraint_info, index_probe, index_scan_match_any, open_read_index,
-            open_read_table, table_scan_match_any,
+            build_index_affinity_string, emit_fk_restrict_halt, emit_fk_violation,
+            emit_guarded_fk_decrement, emit_scan_fk_children, fk_constraint_info, index_probe,
+            open_read_index, open_read_table,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -193,7 +192,7 @@ pub struct InsertEmitCtx<'a> {
 }
 
 impl<'a> InsertEmitCtx<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         program: &mut ProgramBuilder,
         resolver: &Resolver,
@@ -248,7 +247,7 @@ impl<'a> InsertEmitCtx<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn translate_insert(
     resolver: &mut Resolver,
@@ -261,37 +260,21 @@ pub fn translate_insert(
     overriding_system_value: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let opts = ProgramBuilderOpts::new(1, 30, 5);
     program.extend(&opts);
 
-    // Merge INSERT's WITH clause into the SELECT source's WITH clause.
-    // For VALUES/DEFAULT VALUES with subqueries, we route through the multi-row
-    // path which goes through translate_select and handles CTEs properly.
-    // The subqueries of RETURNING and of DO UPDATE can name the CTEs too.
+    // The SELECT or VALUES source, RETURNING and DO UPDATE can name the CTEs.
+    // A WITH clause of the source puts its CTEs on top of them, as SQLite's
+    // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .clone()
         .map(|with| CteScope::new(with, None, &[], program))
         .transpose()?;
-    if let Some(insert_with) = with {
-        if let InsertBody::Select(select, _) = &mut body {
-            match &mut select.with {
-                Some(select_with) => {
-                    // Prepend INSERT's CTEs to SELECT's CTEs
-                    let mut merged = insert_with.ctes;
-                    merged.append(&mut select_with.ctes);
-                    select_with.ctes = merged;
-                    select_with.recursive |= insert_with.recursive;
-                }
-                None => select.with = Some(insert_with),
-            }
-        } else {
-            // WITH clause on INSERT with VALUES or DEFAULT VALUES is not useful
-            // e.g. WITH unused AS (SELECT c FROM a) INSERT INTO b VALUES (1, 2, 3)
-            // but: we can, and indeed must, just ignore it instead of erroring.
-            // leaving this empty else block here for documentation.
-        }
-    }
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..*root
+    };
 
     let namespace = resolver.resolve_queried_table(&tbl_name)?;
     let database_id = namespace.database_id;
@@ -339,7 +322,7 @@ pub fn translate_insert(
             columns,
             body,
             returning,
-            cte_scope.as_ref(),
+            &scope,
             on_conflict,
             connection,
         )?;
@@ -364,7 +347,7 @@ pub fn translate_insert(
         program,
         connection,
         resolver,
-        cte_scope.as_ref(),
+        &scope,
         &table,
         &columns,
         &mut body,
@@ -402,7 +385,7 @@ pub fn translate_insert(
         table_name.as_str(),
         namespace,
         &mut returning,
-        cte_scope.as_ref(),
+        &scope,
         connection,
     )?;
     let reads_columns = updates_on_conflict
@@ -486,6 +469,11 @@ pub fn translate_insert(
         btree_table.rowid_alias_conflict_clause,
         on_conflict.is_some(),
     );
+    // Each constraint to check, one for each index and one for a rowid that
+    // the statement gives, adds about ten instructions: its key, its record,
+    // its insert and its checks. Make room for them at once, so that the
+    // instructions are not copied at each doubling of the Vec.
+    program.reserve_insns(10 * constraints.constraints_to_check.len());
     // Like SQLite, code only an upsert arm that some constraint check can jump
     // to, and bind the names of a DO UPDATE arm only then (insert.c
     // sqlite3GenerateConstraintChecks calls upsert.c sqlite3UpsertDoUpdate
@@ -519,7 +507,7 @@ pub fn translate_insert(
             connection,
             &mut table_references,
             tbl_name.alias.as_ref().map(|alias| alias.as_str()),
-            cte_scope.as_ref(),
+            &scope,
             sets,
             where_clause.as_deref_mut(),
             returning_as_written.clone(),
@@ -582,6 +570,7 @@ pub fn translate_insert(
         &columns,
         &table_references,
         namespace,
+        &scope,
     )?;
     let has_upsert = !upsert_actions.is_empty();
 
@@ -651,7 +640,6 @@ pub fn translate_insert(
         let trigger_ctx = TriggerContext::new(
             btree_table.clone(),
             Some(new_registers),
-            DmlRowForm::UserFacing,
             None, // No OLD for INSERT
         );
         let trigger_ctx = match program
@@ -1076,12 +1064,8 @@ pub fn translate_insert(
             .chain(std::iter::once(insertion.key_register()))
             .collect();
         // Determine the conflict resolution to propagate to AFTER triggers (same logic as BEFORE)
-        let trigger_ctx_after = TriggerContext::new(
-            btree_table.clone(),
-            Some(new_registers_after),
-            DmlRowForm::Stored,
-            None,
-        );
+        let trigger_ctx_after =
+            TriggerContext::new(btree_table.clone(), Some(new_registers_after), None);
         let trigger_ctx_after = match program
             .trigger_conflict_override
             .or(ctx.statement_on_conflict)
@@ -1272,7 +1256,6 @@ pub(crate) fn emit_returning_subqueries(
         .first()
         .expect("INSERT RETURNING target table must exist");
     let cache_state = seed_returning_row_image_in_cache(
-        program,
         table_references,
         reg_columns_start,
         rowid_reg,
@@ -1720,7 +1703,7 @@ fn emit_rowid_generation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_upserts(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -1986,27 +1969,7 @@ fn emit_notnulls(
             // OR REPLACE but no DEFAULT, fall through to ABORT behavior
         }
 
-        // Determine which register to check: for custom type columns with
-        // a DECODE expression, decode the encoded value into a temp register
-        // and check the *decoded* value. This prevents "ghost NULLs" where
-        // ENCODE produces a non-NULL value but DECODE returns NULL. An array's
-        // DECODE runs on its elements, so it never makes the array NULL.
-        let has_decode = !column_mapping.column.is_array()
-            && resolver
-                .schema()
-                .column_has_decode(column_mapping.column, ctx.table.is_strict);
-        let check_reg = if has_decode {
-            let decoded_reg = program.alloc_register();
-            crate::translate::expr::emit_column_expression_form(
-                program,
-                column_mapping.register,
-                decoded_reg,
-                column_mapping.column,
-                ctx.table.is_strict,
-                resolver,
-            )?;
-            decoded_reg
-        } else if is_key {
+        let check_reg = if is_key {
             insertion.key_register()
         } else {
             column_mapping.register
@@ -2062,7 +2025,7 @@ fn emit_notnulls(
                     reg: check_reg,
                     target_pc: value_not_null,
                 });
-                emit_constraint_values_decode(program, resolver, ctx.table, &mut constraint_info)?;
+                emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
             }
             program.emit_insn(Insn::HaltIfNull {
                 constraint_info: Some(Box::new(constraint_info)),
@@ -2275,13 +2238,13 @@ pub(crate) fn column_default_expr(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
@@ -2349,12 +2312,7 @@ fn bind_insert(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(
-                                    expr,
-                                    Some(&mut no_tables),
-                                    &BindScope::default(),
-                                    resolver,
-                                )?;
+                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2376,7 +2334,7 @@ fn bind_insert(
                 program,
                 connection,
                 resolver,
-                ctes,
+                scope,
                 namespace,
                 table,
                 alias,
@@ -2408,7 +2366,8 @@ fn bind_insert(
 /// For DefaultValues, we allocate the cursor and extend the empty values vector with either the
 /// default expressions registered for the columns, or NULLs, so they can be translated into
 /// registers later.
-#[allow(clippy::too_many_arguments, clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
+#[allow(clippy::vec_box)]
 #[turso_macros::trace_stack]
 fn init_source_emission<'a>(
     program: &mut ProgramBuilder,
@@ -2421,6 +2380,7 @@ fn init_source_emission<'a>(
     columns: &[ast::Name],
     table_references: &TableReferences,
     namespace: NamespaceRef,
+    scope: &BindScope,
 ) -> Result<()> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
@@ -2474,6 +2434,7 @@ fn init_source_emission<'a>(
                     resolver,
                     connection,
                     &value_columns,
+                    scope,
                 )?;
                 ctx.value_sources = value_sources;
                 let cursor_id = program.alloc_cursor_id_keyed(
@@ -3197,7 +3158,7 @@ fn emit_pk_uniqueness_check(
                     .map(|i| pk_regs + i)
                     .collect(),
             );
-            emit_constraint_values_decode(program, resolver, ctx.table, &mut constraint_info)?;
+            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
             program.emit_insn(Insn::Halt {
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
@@ -3274,7 +3235,7 @@ fn emit_pk_uniqueness_check(
 
 /// Emit bytecode to check index uniqueness constraint.
 /// Handles partial index predicates, ON REPLACE and UPSERT routing.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_uniqueness_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3345,7 +3306,7 @@ fn emit_index_uniqueness_check(
 }
 
 /// Emit bytecode for unique index conflict detection and handling.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_unique_index_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3422,7 +3383,7 @@ fn emit_unique_index_check(
             index,
             (0..num_cols).map(|i| idx_start_reg + i).collect(),
         );
-        emit_constraint_values_decode(program, resolver, ctx.table, &mut constraint_info)?;
+        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(constraint_info)),
@@ -3544,7 +3505,7 @@ fn emit_preflight_constraint_checks(
 /// Translates an INSERT into a virtual table. Each row is passed to the module's
 /// xUpdate through `VUpdate`. As in SQLite, RETURNING is computed before the
 /// row is written, the way a BEFORE trigger sees it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_virtual_table_insert(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -3554,7 +3515,7 @@ fn translate_virtual_table_insert(
     columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     on_conflict: Option<ResolveType>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
@@ -3589,7 +3550,7 @@ fn translate_virtual_table_insert(
         program,
         connection,
         resolver,
-        ctes,
+        scope,
         &table,
         &columns,
         &mut body,
@@ -3604,7 +3565,7 @@ fn translate_virtual_table_insert(
         table_name,
         namespace,
         &mut returning,
-        ctes,
+        scope,
         connection,
     )?;
     let reads_columns = roles::reads_columns_of(
@@ -3647,8 +3608,15 @@ fn translate_virtual_table_insert(
         let InsertBody::Select(select, _) = body else {
             unreachable!("only a SELECT or VALUES body inserts multiple rows");
         };
-        let (yield_reg, num_values, _) =
-            emit_insert_select_coroutine(program, select, halt_label, resolver, connection, &[])?;
+        let (yield_reg, num_values, _) = emit_insert_select_coroutine(
+            program,
+            select,
+            halt_label,
+            resolver,
+            connection,
+            &[],
+            scope,
+        )?;
         // As in SQLite, the rows are copied into a temporary table first when
         // the SELECT reads the virtual table that the INSERT writes to.
         let temp_table_ctx = if program.is_table_open(&table) {
@@ -3813,7 +3781,7 @@ fn translate_virtual_table_insert(
 /// Builds the table references of an INSERT, which hold only the target table,
 /// and plans the INSERT's RETURNING clause against them: its CTEs, its
 /// subqueries and its result columns.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn plan_insert_returning(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -3821,7 +3789,7 @@ fn plan_insert_returning(
     table_name: &str,
     namespace: NamespaceRef,
     returning: &mut [ResultColumn],
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     connection: &Arc<Connection>,
 ) -> Result<(
     TableReferences,
@@ -3854,7 +3822,7 @@ fn plan_insert_returning(
         connection,
         &mut table_references,
         returning,
-        ctes,
+        scope,
     )?;
     Ok((table_references, result_columns, returning_subqueries))
 }
@@ -3867,7 +3835,7 @@ pub(crate) fn plan_returning(
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
     returning: &mut [ResultColumn],
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
 ) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
@@ -3877,10 +3845,7 @@ pub(crate) fn plan_returning(
         &mut returning_subqueries,
         table_references,
         returning,
-        &BindScope {
-            ctes,
-            ..BindScope::default()
-        },
+        scope,
         resolver,
         connection,
     )?;
@@ -3891,7 +3856,7 @@ pub(crate) fn plan_returning(
 /// Emits the RETURNING row of an INSERT from the registers that hold the
 /// inserted row: the subqueries of the RETURNING clause that read the row,
 /// then the result columns.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_insert_returning_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -3929,8 +3894,9 @@ pub(crate) fn emit_insert_returning_row(
 
 /// Emits a coroutine that yields the rows of the SELECT, or of the multi-row
 /// VALUES, that an INSERT reads. `value_columns` has the column that each
-/// value of a row is written to. Returns the coroutine's yield register, the
-/// number of columns in each row, and the source type of each value of a row.
+/// value of a row is written to. `scope` is the scope of the INSERT, which has
+/// its CTEs. Returns the coroutine's yield register, the number of columns in
+/// each row, and the source type of each value of a row.
 fn emit_insert_select_coroutine(
     program: &mut ProgramBuilder,
     select: ast::Select,
@@ -3938,6 +3904,7 @@ fn emit_insert_select_coroutine(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     value_columns: &[Option<&Column>],
+    scope: &BindScope,
 ) -> Result<(usize, usize, Vec<crate::dialect::CastSource>)> {
     let yield_reg = program.alloc_register();
     let jump_on_definition_label = program.allocate_label();
@@ -3961,6 +3928,7 @@ fn emit_insert_select_coroutine(
             query_destination,
             connection,
             value_columns,
+            scope,
         )
     })?;
 
@@ -4141,7 +4109,7 @@ struct PreflightCtx<'a, 'b> {
     table_references: &'b mut TableReferences,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_constraints_to_check(
     table_name: &str,
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
@@ -4363,7 +4331,7 @@ fn emit_replace_delete_conflicting_row(
 /// violation. For a single-row insert of an immediate FK, it halts, or, when
 /// `parent_may_come_later`, counts a violation that keeps the error info of
 /// the halt.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -4379,10 +4347,7 @@ pub fn emit_fk_child_insert_checks(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
-        let is_self_ref = fk_ref.fk.parent_namespace == namespace.id
-            && child_tbl
-                .name
-                .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
+        let is_self_ref = fk_ref.is_self_referencing();
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
         let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
             if is_deferred || inserting_multiple_rows {
@@ -4662,56 +4627,25 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             target_pc: skip_fk,
         });
 
-        let (new_pk_start, n_cols) =
+        let (new_pk_start, _) =
             build_parent_key_image_for_insert(program, parent_table, &pref, insertion)?;
 
-        // Nothing to do if the key contains NULLs, because a NULL parent key
-        // never matches any child row (SQL NULL semantics)
-        emit_skip_if_any_null(program, new_pk_start, n_cols, skip_fk);
-
-        let child_tbl = &pref.child_table;
-        if let Some(ix) = child_index_for_fk(resolver, database_id, &pref) {
-            let icur = open_read_index(program, &ix, database_id);
-            // Copy key into probe regs and apply child-index affinities
-            let probe_start = program.alloc_registers(n_cols);
-            for i in 0..n_cols {
-                program.emit_insn(Insn::Copy {
-                    src_reg: new_pk_start + i,
-                    dst_reg: probe_start + i,
-                    extra_amount: 0,
-                });
-            }
-            if let Some(count) = NonZeroUsize::new(n_cols) {
-                program.emit_insn(Insn::Affinity {
-                    start_reg: probe_start,
-                    count,
-                    affinities: build_index_affinity_string(&ix, child_tbl),
-                });
-            }
-
-            // Decrement once per matching child row
-            index_scan_match_any(program, icur, probe_start, n_cols, None, |p| {
+        // Decrement once per matching child row.
+        emit_scan_fk_children(
+            program,
+            &pref,
+            new_pk_start,
+            None,
+            database_id,
+            resolver,
+            |p| {
                 let next = p.allocate_label();
                 emit_guarded_fk_decrement(p, next, is_deferred);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
-            })?;
-        } else {
-            table_scan_match_any(
-                program,
-                &pref,
-                new_pk_start,
-                None,
-                database_id,
-                resolver,
-                |p| {
-                    let next = p.allocate_label();
-                    emit_guarded_fk_decrement(p, next, is_deferred);
-                    p.preassign_label_to_next_insn(next);
-                    Ok(())
-                },
-            )?;
-        }
+            },
+        )?;
+
         program.preassign_label_to_next_insn(skip_fk);
     }
     Ok(())

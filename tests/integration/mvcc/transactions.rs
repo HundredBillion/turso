@@ -347,7 +347,7 @@ fn test_dirty_write() {
 
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     // T2 attempts to delete row with ID 1, but fails because T1 has not committed.
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
@@ -382,7 +382,7 @@ fn test_dirty_read() {
     // T2 attempts to read row with ID 1, but doesn't see one because T1 has not committed.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     let row2 = db
@@ -413,7 +413,7 @@ fn test_dirty_read_deleted() {
     // T2 deletes row with ID 1, but does not commit.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     assert!(db
@@ -430,7 +430,7 @@ fn test_dirty_read_deleted() {
     // T3 reads row with ID 1, but doesn't see the delete because T2 hasn't committed.
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     let row = db
@@ -474,7 +474,7 @@ fn test_fuzzy_read() {
     // T2 reads the row with ID 1 within an active transaction.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     let row = db
@@ -493,7 +493,7 @@ fn test_fuzzy_read() {
     // T3 updates the row and commits.
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     let tx3_row = generate_simple_string_row((-2).into(), 1, "Second");
@@ -548,7 +548,7 @@ fn test_lost_update() {
     // T2 attempts to update row ID 1 within an active transaction.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     let tx2_row = generate_simple_string_row((-2).into(), 1, "World");
@@ -557,7 +557,7 @@ fn test_lost_update() {
     // T3 also attempts to update row ID 1 within an active transaction.
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     let tx3_row = generate_simple_string_row((-2).into(), 1, "Hello, world!");
@@ -577,7 +577,7 @@ fn test_lost_update() {
 
     let conn4 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx4 = db.mvcc_store.begin_tx(conn4.get_pager()).unwrap();
     let row = db
@@ -609,7 +609,7 @@ fn test_committed_visibility() {
     // but I like more money, so let me try adding $10 more
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     let tx2_row = generate_simple_string_row((-2).into(), 1, "20");
@@ -630,7 +630,7 @@ fn test_committed_visibility() {
     // can I check how much money I have?
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     let row = db
@@ -656,7 +656,7 @@ fn test_future_row() {
 
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     let tx2_row = generate_simple_string_row((-2).into(), 1, "Hello");
@@ -1027,7 +1027,7 @@ fn test_gc_active_reader_pins_lwm() {
     // T2 begins a read transaction — pins LWM at T2's begin_ts.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
     let tx2_begin_ts = db.mvcc_store.tx_snapshot(tx2).unwrap().begin_ts;
@@ -1035,7 +1035,7 @@ fn test_gc_active_reader_pins_lwm() {
     // T3 updates the row and commits, creating a superseded version.
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     let row_v2 = generate_simple_string_row(table_id, 1, "version_2");
@@ -1488,14 +1488,14 @@ fn test_gc_incremental_respects_held_snapshot() {
     // T2 opens a read snapshot and pins the LWM.
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
 
     // T3 updates and commits v2, superseding v1.
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     db.mvcc_store
@@ -1577,14 +1577,14 @@ fn test_speculative_delete_hides_committed_version() {
     // T2: begin (will write later).
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
 
     // T3: begin, update row 1 → delete sets end=TxID(T3) on T1's version.
     let conn3 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx3 = db.mvcc_store.begin_tx(conn3.get_pager()).unwrap();
     let row_v3 = generate_simple_string_row(table_id, 1, "v3");
@@ -1634,14 +1634,14 @@ fn test_committed_delete_tombstone_conflict() {
     // T2: begin (will write later).
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
 
     // Td: delete row 1 and commit.
     let conn_d = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx_d = db.mvcc_store.begin_tx(conn_d.get_pager()).unwrap();
     assert!(db
@@ -1693,14 +1693,14 @@ fn test_committed_update_version_conflict() {
     // T2: begin (will write later).
     let conn2 = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx2 = db.mvcc_store.begin_tx(conn2.get_pager()).unwrap();
 
     // Td: update row 1 and commit.
     let conn_d = db
         .db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let tx_d = db.mvcc_store.begin_tx(conn_d.get_pager()).unwrap();
     let row_vd = generate_simple_string_row(table_id, 1, "vd");

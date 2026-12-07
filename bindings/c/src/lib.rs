@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::trace;
-use turso_core::{CheckpointMode, ConnectOpts, DatabaseOpts, LimboError, Value};
+use turso_core::{CheckpointMode, ConnectOpts, DatabaseOpts, LimboError, SessionRole, Value};
 use turso_ext::Value as ExtValue;
 use turso_sqlite::SqliteDialect;
 use turso_sqlite::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
@@ -397,6 +397,7 @@ unsafe extern "C" fn scalar_trampoline(
         argc,
         arg_ptrs.as_mut_ptr(),
     );
+
     ctx.result
 }
 
@@ -687,7 +688,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
         }
     };
 
-    match db.connect(ConnectOpts::new().with_readonly(readonly)) {
+    match db.connect(ConnectOpts::new(SessionRole::Superuser).with_readonly(readonly)) {
         Ok(conn) => {
             let stored_filename = if use_memory || temp_path.is_some() {
                 CString::new("".to_string()).unwrap()
@@ -4866,7 +4867,7 @@ mod tests {
             (
                 path,
                 database
-                    .connect(ConnectOpts::new())
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap(),
             )
         };

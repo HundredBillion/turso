@@ -40,7 +40,7 @@ fn bench_tpc_h_queries(criterion: &mut Criterion) {
     let io = Arc::new(PlatformIO::new().unwrap());
     let db = Database::open_file(io, TPC_H_PATH, Arc::new(SqliteDialect)).unwrap();
     let limbo_conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let queries = [

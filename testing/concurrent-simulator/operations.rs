@@ -536,7 +536,7 @@ mod tests {
         )
         .unwrap();
         let connection = database
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         connection
             .execute("CREATE TABLE fts_docs (id INTEGER PRIMARY KEY, body TEXT)")
@@ -569,7 +569,7 @@ mod tests {
         let io = Arc::new(MemoryIO::new());
         let database = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
         let connection = database
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         for (_, sql) in crate::workloads::scan_sim_schema() {
             connection.execute(&sql).unwrap();

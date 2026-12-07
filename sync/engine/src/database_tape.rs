@@ -16,6 +16,7 @@ use crate::{
     wal_session::WalSession,
     Result,
 };
+use turso_core::SessionRole;
 
 /// Simple wrapper over `turso::Database` which extends its intereface with few methods
 /// to collect changes made to the database and apply/revert arbitrary changes to the database
@@ -270,7 +271,7 @@ impl DatabaseTape {
         })
     }
     fn connect_options(&self) -> ConnectOpts {
-        ConnectOpts::new().with_encryption_key(self.encryption_key.clone())
+        ConnectOpts::new(SessionRole::Superuser).with_encryption_key(self.encryption_key.clone())
     }
 
     /// Start raw WAL edit session which can append or rollback pages directly in the current WAL
@@ -1706,7 +1707,7 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
             turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
-        db1.connect(ConnectOpts::new())
+        db1.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
             .execute("PRAGMA journal_mode = 'mvcc'")
             .unwrap();
@@ -1794,7 +1795,7 @@ mod tests {
         let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
         let db1 =
             turso_core::Database::open_file(io.clone(), db_path1, Arc::new(SqliteDialect)).unwrap();
-        db1.connect(ConnectOpts::new())
+        db1.connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
             .execute("PRAGMA journal_mode = 'mvcc'")
             .unwrap();

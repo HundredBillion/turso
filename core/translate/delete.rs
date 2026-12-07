@@ -87,7 +87,7 @@ fn validate_delete(
 
 /// Plans and optimizes a DELETE, up to its emission with
 /// [crate::translate::emitter::emit_program].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn plan_delete(
     tbl_name: &QualifiedName,
@@ -99,6 +99,7 @@ pub fn plan_delete(
     truncate: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<Plan> {
     let (privilege, command) = if truncate {
         (ast::Privilege::Truncate, Command::Truncate)
@@ -125,7 +126,7 @@ pub fn plan_delete(
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
-        ..BindScope::default()
+        ..*root
     };
     let mut delete_plan = prepare_delete_plan(
         program,
@@ -274,7 +275,7 @@ fn filter_deleted_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn prepare_delete_plan(
     program: &mut ProgramBuilder,

@@ -9,7 +9,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 use turso_core::io::{FileId, FileSyncType};
 use turso_core::{
     Buffer, Clock, Completion, ConnectOpts, Connection, Database, Dialect, File, FromValueRow,
-    MemoryIO, MonotonicInstant, OpenFlags, Row, WallClockInstant, IO,
+    MemoryIO, MonotonicInstant, OpenFlags, Row, SessionRole, WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -280,7 +280,7 @@ impl TempDatabaseBuilder {
         }
         let db = Database::open(io.clone(), db_path.to_str().unwrap(), options).unwrap();
         let connect_opts = || {
-            ConnectOpts::new().with_encryption_key(
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                 self.encryption
                     .as_ref()
                     .map(|opts| turso_core::EncryptionKey::from_hex_string(&opts.hexkey).unwrap()),
@@ -358,7 +358,7 @@ impl TempDatabase {
         let conn = self
             .db
             .connect(
-                ConnectOpts::new().with_encryption_key(
+                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
                     self.encryption.as_ref().map(|opts| {
                         turso_core::EncryptionKey::from_hex_string(&opts.hexkey).unwrap()
                     }),
@@ -895,7 +895,7 @@ impl File for SyncCountingFile {
 mod tests {
     use std::{sync::Arc, vec};
     use tempfile::TempDir;
-    use turso_core::{ConnectOpts, Database, StepResult, IO};
+    use turso_core::{ConnectOpts, Database, SessionRole, StepResult, IO};
     use turso_sqlite::SqliteDialect;
 
     use crate::common::{do_flush, ExecRows};
@@ -1177,11 +1177,11 @@ mod tests {
         let mut connections = Vec::new();
 
         // Create a new connection to verify persistence
-        let verification_conn = db.connect(ConnectOpts::new())?;
+        let verification_conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         // Create multiple connections and create a table from each
 
         for i in 0..NUM_CONNECTIONS {
-            let conn = db.connect(ConnectOpts::new())?;
+            let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
             connections.push(conn);
 
             // Create a unique table name for this connection

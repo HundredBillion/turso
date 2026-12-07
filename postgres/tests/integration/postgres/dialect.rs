@@ -26,7 +26,7 @@ fn postgres_cannot_attach_a_sqlite_database() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute(format!("ATTACH '{}' AS aux", path.display()))
         .expect_err("a PostgreSQL connection must not attach a SQLite file");

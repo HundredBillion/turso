@@ -106,7 +106,7 @@ fn setup_fts_db(temp_dir: &TempDir, row_count: usize) -> Arc<Database> {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
 
@@ -160,7 +160,7 @@ fn setup_fts_db(temp_dir: &TempDir, row_count: usize) -> Arc<Database> {
 fn setup_fts_churn_db(temp_dir: &TempDir, commit_count: usize) -> Arc<Database> {
     let db = setup_fts_db(temp_dir, 0);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA fts_merge_threshold = 32").unwrap();
 
@@ -200,7 +200,7 @@ fn bench_fts_cold_query(criterion: &mut Criterion) {
                     for _ in 0..iters {
                         // Fresh connection = no cached directory
                         let conn = db
-                            .connect(ConnectOpts::new())
+                            .connect(ConnectOpts::new(SessionRole::Superuser))
                             .unwrap();
                         let start = std::time::Instant::now();
                         let mut stmt = conn
@@ -235,7 +235,7 @@ fn bench_fts_warm_query(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_fts_db(&temp_dir, row_count);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
 
         // Warm up: run one query to populate the directory cache
@@ -284,7 +284,7 @@ fn bench_fts_connection_pool_query(criterion: &mut Criterion) {
     for connection_count in [1, 2, 4] {
         let connections = (0..connection_count)
             .map(|_| {
-                db.connect(ConnectOpts::new())
+                db.connect(ConnectOpts::new(SessionRole::Superuser))
                     .unwrap()
             })
             .collect::<Vec<_>>();
@@ -336,7 +336,7 @@ fn bench_fts_query_selectivity(criterion: &mut Criterion) {
     let temp_dir = tempfile::tempdir().unwrap();
     let db = setup_fts_db(&temp_dir, row_count);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     // Warm up
@@ -387,7 +387,7 @@ fn bench_fts_insert_then_query(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_fts_db(&temp_dir, row_count);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
 
@@ -450,7 +450,7 @@ fn bench_fts_segment_churn_query(criterion: &mut Criterion) {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = setup_fts_churn_db(&temp_dir, commit_count);
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         let dense_sql = "SELECT fts_score(body, 'common') AS score, id \
                          FROM docs \
@@ -527,7 +527,7 @@ fn bench_fts_single_row_commit_churn(criterion: &mut Criterion) {
                         let temp_dir = tempfile::tempdir().unwrap();
                         let db = setup_fts_db(&temp_dir, 0);
                         let conn = db
-                            .connect(ConnectOpts::new())
+                            .connect(ConnectOpts::new(SessionRole::Superuser))
                             .unwrap();
                         conn.execute(format!("PRAGMA fts_merge_threshold = {merge_threshold}"))
                             .unwrap();
@@ -579,7 +579,7 @@ fn bench_fts_large_merge_boundary(criterion: &mut Criterion) {
             let temp_dir = tempfile::tempdir().unwrap();
             let db = setup_fts_db(&temp_dir, 0);
             let conn = db
-                .connect(ConnectOpts::new())
+                .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
             conn.execute(format!("PRAGMA fts_merge_threshold = {merge_threshold}"))
                 .unwrap();
@@ -700,7 +700,7 @@ fn setup_fts_fragmented_db(
     let temp_dir = tempfile::tempdir().unwrap();
     let db = setup_fts_db(&temp_dir, 0);
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
     let rows_per_segment = 512 / segment_count;
@@ -777,7 +777,7 @@ fn bench_fts_searcher_cache(criterion: &mut Criterion) {
         )
         .unwrap();
         let conn = db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
         conn.execute("PRAGMA fts_merge_threshold = 0").unwrap();
         conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")

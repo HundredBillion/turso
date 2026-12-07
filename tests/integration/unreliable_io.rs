@@ -201,7 +201,7 @@ impl UnreliableIo {
             db_path.to_str().unwrap(),
             Arc::new(SqliteDialect),
         )?;
-        let recovered = recovered_db.connect(ConnectOpts::new())?;
+        let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         Ok((dir, recovered))
     }
 

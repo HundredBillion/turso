@@ -5,6 +5,7 @@ use std::sync::{atomic::Ordering, Arc};
 use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
 use crate::schema::{BTreeTable, Schema, SequencesByNamespace, TypeDef};
+use crate::security::roles::SessionRole;
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
 use crate::storage::sqlite3_ondisk::{
     CacheSize, DatabaseHeader, PageSize, RawVersion, TextEncoding, WAL_FRAME_HEADER_SIZE,
@@ -348,10 +349,10 @@ pub(crate) fn open_vacuum_temp_db(
     };
     let conn = match page_codec {
         Some(codec) => {
-            db.connect(ConnectOpts::new().with_page_codec(codec))?
+            db.connect(ConnectOpts::new(SessionRole::Superuser).with_page_codec(codec))?
         }
         None => db.connect(
-            ConnectOpts::new().with_encryption_key(encryption_key),
+            ConnectOpts::new(SessionRole::Superuser).with_encryption_key(encryption_key),
         )?,
     };
     if conn.get_encryption_cipher_mode().is_none() {
@@ -456,9 +457,8 @@ pub(crate) fn capture_custom_types(
 ) -> Vec<(String, Arc<TypeDef>)> {
     source.with_schema(db_id, |schema| {
         schema
-            .type_registry
-            .iter()
-            .filter(|(_, td)| !td.is_builtin)
+            .type_registry()
+            .user_types()
             .map(|(name, td)| (name.clone(), td.clone()))
             .collect()
     })
@@ -619,7 +619,7 @@ pub(crate) fn vacuum_target_build_step(
                 if !config.source_custom_types.is_empty() {
                     state.target_conn.with_schema_mut(|target_schema| {
                         for (name, td) in &config.source_custom_types {
-                            target_schema.type_registry.insert(name.clone(), td.clone());
+                            target_schema.add_user_type(name.clone(), td.clone());
                         }
                     })?;
                 }
@@ -2509,6 +2509,7 @@ mod tests {
     use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::io::{FileId, FileSyncType};
     use crate::schema::Schema;
+    use crate::security::roles::SessionRole;
     use crate::storage::encryption::{CipherMode, EncryptionKey};
     use crate::storage::pager::test_writes::{commit_new_pages, commit_write_tx};
     use crate::storage::pager::Page;
@@ -2825,7 +2826,7 @@ mod tests {
     fn install_committed_vacuum_image_updates_connection_and_shared_schema() -> Result<()> {
         let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
         let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse))?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
         conn.with_schema_mut(|schema| {
             schema.schema_version = 1;
@@ -2860,7 +2861,7 @@ mod tests {
     fn cleanup_after_published_vacuum_installs_committed_image() -> Result<()> {
         let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
         let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse))?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
         conn.with_schema_mut(|schema| {
             schema.schema_version = 1;
@@ -2913,7 +2914,7 @@ mod tests {
             None,
             Arc::new(DialectThatCannotParse),
         )?;
-        let source_conn = source_db.connect(ConnectOpts::new())?;
+        let source_conn = source_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         // Source is uninitialized so its header reserved_space isn't usable.
         // Derive from the IOContext to keep reserved_space and the auto-
         // installed checksum context consistent under `feature = "checksum"`.
@@ -2963,7 +2964,7 @@ mod tests {
             None,
             Arc::new(DialectThatCannotParse),
         )?;
-        let conn = db.connect(ConnectOpts::new())?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         conn.set_sync_mode(crate::SyncMode::Off);
         conn.wal_auto_actions_disable();
 
@@ -3011,7 +3012,7 @@ mod tests {
             None,
             Arc::new(DialectThatCannotParse),
         )?;
-        let source_conn = source_db.connect(ConnectOpts::new())?;
+        let source_conn = source_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
         let temp = open_vacuum_temp_db(&source_conn, &source_db, 4096, 0)?;
 
         let mut source_header = DatabaseHeader::default();
@@ -3065,7 +3066,7 @@ mod tests {
             None,
             Arc::new(DialectThatCannotParse),
         )?;
-        let source_conn = source_db.connect(ConnectOpts::new())?;
+        let source_conn = source_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
 
         let temp = open_vacuum_temp_db(&source_conn, &source_db, 4096, 0)?;
 
@@ -3102,7 +3103,7 @@ mod tests {
             Arc::new(DialectThatCannotParse),
         )?;
         let source_conn = source_db
-            .connect(ConnectOpts::new().with_encryption_key(Some(key)))?;
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(Some(key)))?;
         let reserved_space = source_conn
             .get_reserved_bytes()
             .expect("encrypted source should have reserved bytes");

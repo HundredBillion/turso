@@ -189,7 +189,7 @@ impl MvccTestDbNoConn {
             .as_ref()
             .map(|e| EncryptionKey::from_hex_string(&e.hexkey).unwrap());
         self.get_db()
-            .connect(ConnectOpts::new().with_encryption_key(enc_key))
+            .connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(enc_key))
             .unwrap()
     }
 }

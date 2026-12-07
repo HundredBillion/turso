@@ -11,7 +11,7 @@ fn session_runs_as_the_role_it_was_opened_as() {
 
     let alice = PgConnection::connect_with(
         &db.db,
-        ConnectOpts::new().with_role(SessionRole::Named("alice".to_string())),
+        ConnectOpts::new(SessionRole::Named("alice".to_string())),
     )
     .unwrap();
 
@@ -34,7 +34,7 @@ fn connecting_as_a_role_that_does_not_exist_fails() {
     for name in ["alice", "public"] {
         let Err(error) = db
             .db
-            .connect(ConnectOpts::new().with_role(SessionRole::Named(name.to_string())))
+            .connect(ConnectOpts::new(SessionRole::Named(name.to_string())))
         else {
             panic!("connecting as {name}, which does not exist, succeeded");
         };
@@ -961,7 +961,7 @@ fn stored_membership_table_keeps_memberships_unique() {
 fn connect_as(db: &TempDatabase, name: &str) -> PgConnection {
     PgConnection::connect_with(
         &db.db,
-        ConnectOpts::new().with_role(SessionRole::Named(name.to_string())),
+        ConnectOpts::new(SessionRole::Named(name.to_string())),
     )
     .unwrap()
 }

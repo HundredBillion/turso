@@ -15,7 +15,7 @@ fn create_role_fails_under_a_dialect_without_roles() {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
 
     let error = create_role(&conn, "alice").unwrap_err();
@@ -35,7 +35,7 @@ fn drop_role_fails_under_a_dialect_without_roles() {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     let drop_role = ast::Cmd::Stmt(ast::Stmt::DropRole {
         if_exists: true,
@@ -76,7 +76,7 @@ fn row_security_statements_reject_a_materialized_view() {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t (x)").unwrap();
     conn.execute("CREATE MATERIALIZED VIEW mv AS SELECT x FROM t")
@@ -122,7 +122,7 @@ fn enabling_row_security_fails_under_a_dialect_without_it() {
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t (x)").unwrap();
     let enable = ast::Cmd::Stmt(ast::Stmt::AlterTable(ast::AlterTable {
@@ -153,7 +153,7 @@ fn dialect_without_roles_refuses_role_owner_privilege_and_row_security_statement
     )
     .unwrap();
     let conn = db
-        .connect(turso_core::ConnectOpts::new())
+        .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE t(a)").unwrap();
     conn.execute("CREATE SEQUENCE s").unwrap();

@@ -39,7 +39,7 @@ fn database_fts_build_and_merge_use_only_the_fts_allocator() {
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
         .unwrap();
@@ -125,7 +125,7 @@ fn database_with_failing_fts_allocator(mvcc: bool) -> (Arc<Connection>, FailingA
     )
     .unwrap();
     let conn = db
-        .connect(ConnectOpts::new())
+        .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     if mvcc {
         conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();

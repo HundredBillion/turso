@@ -201,7 +201,7 @@ impl TempDatabase {
 
     pub fn connect_limbo(&self) -> Arc<turso_core::Connection> {
         self.db
-            .connect(ConnectOpts::new())
+            .connect(ConnectOpts::new(SessionRole::Superuser))
             .unwrap()
     }
 

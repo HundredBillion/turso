@@ -22,7 +22,7 @@ fn open_conn(io: Arc<MemorySimIO>, path: &str) -> Result<Arc<Connection>> {
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn = db.connect(ConnectOpts::new())?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     Ok(conn)
 }
 
@@ -35,8 +35,8 @@ fn open_two_conns(io: Arc<MemorySimIO>, path: &str) -> Result<(Arc<Connection>, 
         None,
         Arc::new(SqliteDialect),
     )?;
-    let conn1 = db.connect(ConnectOpts::new())?;
-    let conn2 = db.connect(ConnectOpts::new())?;
+    let conn1 = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let conn2 = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     Ok((conn1, conn2))
 }
 
