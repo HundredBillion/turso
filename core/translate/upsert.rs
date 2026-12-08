@@ -21,8 +21,8 @@ use crate::translate::emitter::{
 use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
-    affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
-    fire_fk_update_actions, has_post_update_fk_steps,
+    affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
+    has_post_update_fk_steps,
 };
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
@@ -187,7 +187,10 @@ pub fn resolve_upsert_target(
         vec![JoinedTable {
             op: Operation::default_scan_for(table),
             table: table.clone(),
-            identifier: normalize_ident(alias.map_or(table.name(), |alias| alias.as_str())),
+            identifier: normalize_ident(
+                resolver.schema().ident_rules(),
+                alias.map_or(table.name(), |alias| alias.as_str()),
+            ),
             has_alias: alias.is_some(),
             internal_id: ast::TableInternalId::SELF_TABLE,
             unmatched_right_rows_plan: None,
@@ -272,14 +275,15 @@ pub fn resolve_upsert_target(
             let key = idx.bound_key_expr(pos);
             let key_collation = ic.collation.to_string();
             let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
-                collation.is_none_or(|c| c.eq_ignore_ascii_case(&key_collation))
-                    && match &key {
-                        Some(key) => exprs_are_equivalent_as_written(target, key),
-                        None => matches!(
-                            target,
-                            ast::Expr::Column { column, .. } if *column == ic.pos_in_table
-                        ),
-                    }
+                collation.is_none_or(|c| {
+                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
+                }) && match &key {
+                    Some(key) => exprs_are_equivalent_as_written(target, key),
+                    None => matches!(
+                        target,
+                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                    ),
+                }
             };
             if !targets.iter().any(is_key) {
                 continue 'indexes;
@@ -336,7 +340,7 @@ pub fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(alias);
+        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -765,7 +769,7 @@ pub fn emit_upsert(
                 bt.columns(),
                 new_start,
                 None,
-                &bt.name.to_ascii_lowercase(),
+                &bt.name.key(),
                 &layout,
             )?;
 
@@ -852,7 +856,6 @@ pub fn emit_upsert(
         }
         _ => crate::alloc::vec![],
     };
-    let has_parent_fk_checks = !affected_parent_fks.is_empty();
     let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
     let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = table_btree {
         let relevant_before_update_triggers = get_triggers_including_temp(
@@ -1000,79 +1003,26 @@ pub fn emit_upsert(
         None
     };
     let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
-    let has_direct_rowid_update = set_pairs
-        .iter()
-        .any(|(idx, _)| *idx == rowid_alias_idx.unwrap_or(ROWID_SENTINEL));
-    let has_user_provided_rowid = if let Some(i) = rowid_alias_idx {
-        set_pairs.iter().any(|(idx, _)| *idx == i) || has_direct_rowid_update
-    } else {
-        has_direct_rowid_update
-    };
-
-    let rowid_set_clause_reg = if has_user_provided_rowid {
-        Some(new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg))
-    } else {
-        None
-    };
     if let Some(bt) = table.btree() {
         if connection.foreign_keys_enabled() {
             let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-
-            // Child-side checks
-            if resolver.with_schema(upsert_database_id, |s| {
-                s.has_child_fks(ctx.namespace.id, bt.name.as_str())
-            }) {
-                let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
-                let affected_cols = bt.columns_affected_by_update(
-                    directly_changed_cols.iter().chain(rowid_alias_if_changed),
-                )?;
-                emit_fk_child_update_counters(
-                    program,
-                    &bt,
-                    &table_name,
-                    ctx.cursor_id,
-                    new_start,
-                    rowid_new_reg,
-                    &affected_cols,
-                    !affected_parent_fks.is_empty(),
-                    upsert_namespace,
-                    resolver,
-                    &layout,
-                )?;
-            }
-            let upsert_indices: Vec<_> = resolver.with_schema(upsert_database_id, |s| {
-                s.get_indices(ctx.namespace.id, table.name())
-                    .cloned()
-                    .collect()
-            });
-            let affected_upsert_indices: Vec<_> = upsert_indices
-                .iter()
-                .filter_map(|idx| {
-                    upsert_index_is_affected(
-                        &table_references.joined_tables()[0],
-                        idx,
-                        &directly_changed_cols,
-                        rowid_changed,
-                    )
-                    .map(|affected| affected.then_some(idx))
-                    .transpose()
-                })
-                .collect::<crate::Result<_>>()?;
-            if has_parent_fk_checks {
-                emit_fk_update_parent_actions(
-                    program,
-                    &bt,
-                    &affected_parent_fks,
-                    affected_upsert_indices.into_iter(),
-                    ctx.cursor_id,
-                    ctx.conflict_rowid_reg,
-                    new_start,
-                    new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                    rowid_set_clause_reg,
-                    upsert_database_id,
-                    resolver,
-                )?;
-            }
+            let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
+            let affected_cols = bt.columns_affected_by_update(
+                directly_changed_cols.iter().chain(rowid_alias_if_changed),
+            )?;
+            emit_fk_update_checks(
+                program,
+                &bt,
+                &affected_parent_fks,
+                ctx.cursor_id,
+                ctx.conflict_rowid_reg,
+                new_start,
+                rowid_new_reg,
+                &affected_cols,
+                upsert_namespace,
+                resolver,
+                &layout,
+            )?;
         }
     }
 
@@ -1795,11 +1745,12 @@ fn collect_set_clauses_for_upsert(
     set_items: &[ast::Set],
     resolver: &Resolver,
 ) -> crate::Result<Vec<(usize, Box<ast::Expr>)>> {
+    let rules = resolver.schema().ident_rules();
     let lookup: HashMap<String, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (n.to_lowercase(), i)))
+        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
         .collect();
 
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
@@ -1808,7 +1759,7 @@ fn collect_set_clauses_for_upsert(
         let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
         for (cn, e) in set.col_names.iter().zip(values) {
             let mut e = Box::new(e);
-            let ident = normalize_ident(cn.as_str());
+            let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];

@@ -1470,8 +1470,7 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn is_empty_table(&mut self) -> IOResultOr<bool> {
         loop {
-            let state = self.is_empty_table_state.clone();
-            match state {
+            match std::mem::replace(&mut self.is_empty_table_state, EmptyTableState::Start) {
                 EmptyTableState::Start => {
                     // On spill `return_if_io!` propagates `IO` up unchanged —
                     // we have not produced a page yet, the state stays at
@@ -1497,6 +1496,9 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG, name = "prev"))]
     pub fn get_prev_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
+            if self.stack.current_page == -1 {
+                return Ok::<_, Box<crate::LimboError>>(IOResult::Done(false));
+            }
             loop {
                 // Resume hook: if a previous backwards-iteration call yielded
                 // for spill IO mid-descent, the loop-top mutations
@@ -7064,6 +7066,9 @@ impl CursorTrait for BTreeCursor {
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn prev(&mut self) -> IOResultOr<()> {
+        if self.valid_state == CursorValidState::Invalid {
+            return Ok(IOResult::Done(()));
+        }
         loop {
             match self.advance_state {
                 AdvanceState::Start => {
@@ -12490,7 +12495,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: Ident::new("testindex".to_string()),
+                name: Ident::internal("testindex".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many((0..10).map(|i| format!("test{i}"))),
@@ -12666,7 +12671,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: Ident::new("testindex".to_string()),
+                name: Ident::internal("testindex".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
@@ -13070,7 +13075,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: Ident::new("testindex".to_string()),
+                name: Ident::internal("testindex".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
@@ -14718,6 +14723,38 @@ mod tests {
     }
 
     #[test]
+    fn seek_to_last_on_empty_table_reloads_root_after_cache_clear() {
+        let pager = empty_pager(4096, PageCache::default());
+        pager.begin_read_tx().unwrap();
+        run_until_done(
+            || pager.begin_write_tx(WalAutoActions::all_enabled()),
+            &pager,
+        )
+        .unwrap();
+        let page2 = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+        btree_init_page(&page2, PageType::TableLeaf, 0, pager.usable_space());
+        let root_page = page2.get().id() as i64;
+        drop(page2);
+        commit_tx(&pager);
+
+        pager.begin_read_tx().unwrap();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+
+        // Clear the cursor's page stack and flush clean cached pages, as happens
+        // after a peer clear/rollback and cache invalidation.
+        cursor.invalidate_btree_cache();
+        pager.clear_page_cache(false);
+
+        // A second seek_to_last() must re-read the root page instead of using an
+        // unloaded PageRef left behind in is_empty_table_state.
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+    }
+
+    #[test]
     fn new_rowid_after_delete_appends_after_last_row() {
         let (pager, root_page, mut cursor) = three_rows_with_middle_deleted();
         let new_rowid = append_with_new_rowid(&mut cursor, &pager);
@@ -14820,7 +14857,7 @@ mod tests {
         )
         .unwrap() as i64;
         let index = Index {
-            name: Ident::new("seek_empty_index".to_string()),
+            name: Ident::internal("seek_empty_index".to_string()),
             where_clause: None,
             prefilter: None,
             columns: IndexColumn::new_many(["value".to_string()]),
@@ -15710,7 +15747,7 @@ mod tests {
             )
             .unwrap() as i64;
             let index = Index {
-                name: Ident::new("peer_index".to_string()),
+                name: Ident::internal("peer_index".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(["k".to_string(), "v".to_string()]),

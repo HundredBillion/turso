@@ -4,24 +4,32 @@ use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
+use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
+use crate::translate::plan::{ColumnMask, QueryDestination};
+use crate::translate::select::translate_select;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
 use crate::translate::{
     build_program,
     emitter::Resolver,
-    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
+    expr::{
+        expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
+        BindScope,
+    },
     new_program_builder,
     planner::ROWID_STRS,
     translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::turso_assert;
-use crate::util::{normalize_ident, rewrite_from_clause_expressions, rewrite_select_expressions};
+use crate::util::{
+    normalize_ident, rewrite_from_clause_expressions, rewrite_select_expressions, single_value_of,
+};
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
-use crate::{bail_parse_error, QueryMode, Result};
+use crate::{bail_parse_error, Dialect, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
 
@@ -406,8 +414,8 @@ fn rewrite_trigger_expr_single_for_subprogram(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ns.as_str());
-            let col = normalize_ident(col.as_str());
+            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
+            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
 
             if let Some(row) = TriggerRow::from_qualifier(&ns) {
                 let mut param_alloc = ctx.param_alloc.borrow_mut();
@@ -423,7 +431,10 @@ fn rewrite_trigger_expr_single_for_subprogram(
                     );
                     return Ok(());
                 }
-                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
+                if ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
+                {
                     *e = parameter_from_index(param_alloc.param(row, None), None);
                     return Ok(());
                 }
@@ -508,6 +519,7 @@ fn execute_trigger_commands(
         || {
             ProgramBuilder::new_for_trigger(
                 QueryMode::Normal,
+                program.ident_rules(),
                 program.capture_data_changes_info().clone(),
                 ProgramBuilderOpts::new(1, 32, 2),
                 trigger.clone(),
@@ -542,6 +554,23 @@ fn execute_trigger_commands(
     let mut body_may_abort = false;
     resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
         for command in trigger.commands.iter() {
+            if let Some((column, value)) =
+                trigger_assignment(command, resolver.catalog.dialect.as_ref())
+            {
+                // As for a SELECT, the builder records the function calls and
+                // RAISE(ABORT) expressions of the value that may abort.
+                subprogram_builder.set_may_abort(false);
+                emit_trigger_assignment(
+                    &column,
+                    value,
+                    &subprogram_ctx,
+                    resolver,
+                    &mut subprogram_builder,
+                    connection,
+                )?;
+                body_may_abort |= subprogram_builder.may_abort();
+                continue;
+            }
             let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
             // The translation of an INSERT, UPDATE or DELETE sets the flag from
             // its own analysis, or keeps this conservative value. A SELECT
@@ -582,6 +611,146 @@ fn execute_trigger_commands(
         ignore_jump_target,
     )?;
     Ok(true)
+}
+
+/// The columns of `table` that the commands of `triggers` assign to NEW.
+pub(crate) fn columns_modified_by_triggers(
+    triggers: &[Arc<Trigger>],
+    table: &BTreeTable,
+    dialect: &dyn Dialect,
+) -> Result<ColumnMask> {
+    let mut columns = ColumnMask::default();
+    for command in triggers.iter().flat_map(|trigger| &trigger.commands) {
+        let Some((column, _)) = trigger_assignment(command, dialect) else {
+            continue;
+        };
+        let (index, _) = assigned_column(table, &column)?;
+        columns.set(index)?;
+    }
+    Ok(columns)
+}
+
+/// The column and the value of a trigger command that assigns to NEW: the
+/// command `SELECT f('column', value)` with no other clause, where `f` is the
+/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
+/// None for any other command.
+pub(crate) fn trigger_assignment<'a>(
+    command: &'a ast::TriggerCmd,
+    dialect: &dyn Dialect,
+) -> Option<(ast::Name, &'a Expr)> {
+    let function = dialect.trigger_assign_function()?;
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        ..
+    } = single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case(function)
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
+    }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    Some((ast::Name::exact(sanitize_string(column)), value))
+}
+
+/// Emits `NEW.column := value` of a trigger body, for
+/// [execute_trigger_commands]. It computes `value` into a register of the
+/// program, as a SELECT computes a scalar subquery, so the value can have
+/// subqueries, and converts it to the type of the column. Then it copies the
+/// value into the register of the caller that holds the column. A later read
+/// of the column in the program reads that register, so it sees the new value.
+fn emit_trigger_assignment(
+    column: &ast::Name,
+    value: &ast::Expr,
+    ctx: &TriggerSubprogramContext,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let (index, _) = assigned_column(&ctx.table, column)?;
+    let parameter = {
+        let mut param_alloc = ctx.param_alloc.borrow_mut();
+        if !param_alloc.has_row(TriggerRow::New) {
+            return Err(TriggerRow::New.not_available_error());
+        }
+        param_alloc.param(TriggerRow::New, Some(index))
+    };
+    let mut select = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![ast::ResultColumn::Expr(Box::new(value.clone()), None)],
+                from: None,
+                where_clause: None,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    };
+    rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
+    // The statement converts the row that NEW reads to the column types
+    // before the triggers run. PostgreSQL converts an assigned value at the
+    // assignment, so NEW keeps values of the column types.
+    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
+        translate_select(
+            select,
+            resolver,
+            program,
+            QueryDestination::RowValueSubqueryResult {
+                result_reg_start: reg,
+                num_regs: 1,
+                row_count_reg: None,
+            },
+            connection,
+            &BindScope::default(),
+        )
+        .map(|_| ())
+    })?;
+    // A read of NEW is a parameter, and the compiler takes a parameter as a
+    // constant. A later read sees the new value only because this program
+    // does not give the register of a constant to an equal constant, and
+    // does not move its constants to an init section (see
+    // ProgramBuilder::emit_constant_insns).
+    program.emit_insn(Insn::SetParam {
+        index: parameter,
+        src: value_reg,
+    });
+    Ok(())
+}
+
+/// The index and the definition of the column of `table` that an
+/// assignment to NEW sets.
+pub(crate) fn assigned_column<'a>(
+    table: &'a BTreeTable,
+    column: &ast::Name,
+) -> Result<(usize, &'a Column)> {
+    let Some(found) = table.get_column(&normalize_ident(table.name.rules(), column.as_str()))
+    else {
+        bail_parse_error!("no such column: NEW.{}", column.as_str());
+    };
+    Ok(found)
 }
 
 /// Emits the Program instruction that runs a built trigger program, for
@@ -647,7 +816,9 @@ pub fn has_relevant_triggers_type_only(
     table: &BTreeTable,
 ) -> bool {
     let mut triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
-    triggers.any(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
+    triggers.any(|trigger| {
+        trigger_fires_on_event(table.name.rules(), trigger, &event, updated_column_names)
+    })
 }
 
 /// Check if there are any triggers for a given event (regardless of time).
@@ -661,11 +832,13 @@ pub fn get_relevant_triggers_type_and_time<'a>(
     table: &'a BTreeTable,
 ) -> impl Iterator<Item = Arc<Trigger>> + 'a + Clone {
     let triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
+    let rules = table.name.rules();
 
     // Filter triggers by event
     triggers
         .filter(move |trigger| {
-            trigger_fires_on_event(trigger, &event, updated_column_names) && trigger.time == time
+            trigger_fires_on_event(rules, trigger, &event, updated_column_names)
+                && trigger.time == time
         })
         .cloned()
 }
@@ -673,11 +846,15 @@ pub fn get_relevant_triggers_type_and_time<'a>(
 /// Like SQLite, compares the names as written, so `SET rowid = ...` fires
 /// `UPDATE OF rowid` but not `UPDATE OF oid` or `UPDATE OF <INTEGER PRIMARY KEY column>`.
 /// Unrecognized column names in UPDATE OF therefore never match.
-fn any_trigger_column_updated(trigger_cols: &[ast::Name], updated_cols: &[ast::Name]) -> bool {
+fn any_trigger_column_updated(
+    rules: &dyn crate::schema::ident::IdentRules,
+    trigger_cols: &[ast::Name],
+    updated_cols: &[ast::Name],
+) -> bool {
     trigger_cols.iter().any(|trigger_col| {
-        updated_cols
-            .iter()
-            .any(|set_col| set_col.as_str().eq_ignore_ascii_case(trigger_col.as_str()))
+        updated_cols.iter().any(|set_col| {
+            crate::schema::ident::same(rules, set_col.as_str(), trigger_col.as_str())
+        })
     })
 }
 
@@ -759,6 +936,9 @@ pub fn get_triggers_including_temp(
         }
         triggers = list.into();
     }
+    if resolver.catalog.dialect.fires_triggers_in_name_order() {
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    }
     triggers
 }
 
@@ -795,7 +975,14 @@ pub fn has_triggers_including_temp(
         // Check temp schema for triggers that target this database.
         let has_temp = resolver.with_schema(crate::TEMP_DB_ID, |s| {
             s.get_triggers_for_table(NamespaceId::ROOT, table.name.as_str())
-                .filter(|trigger| trigger_fires_on_event(trigger, &event, updated_column_names))
+                .filter(|trigger| {
+                    trigger_fires_on_event(
+                        table.name.rules(),
+                        trigger,
+                        &event,
+                        updated_column_names,
+                    )
+                })
                 .any(|trigger| match trigger.target_database_id {
                     Some(target_db) => target_db == database_id,
                     None => s
@@ -813,6 +1000,7 @@ pub fn has_triggers_including_temp(
 /// Returns true when `trigger` fires for a statement of kind `event` that
 /// assigns the columns `updated_column_names`.
 fn trigger_fires_on_event(
+    rules: &dyn crate::schema::ident::IdentRules,
     trigger: &Trigger,
     event: &TriggerEvent,
     updated_column_names: Option<&[ast::Name]>,
@@ -826,7 +1014,7 @@ fn trigger_fires_on_event(
             // are in the UPDATE SET clause
             let updated_cols =
                 updated_column_names.expect("UPDATE should contain some updated columns");
-            any_trigger_column_updated(trigger_cols, updated_cols)
+            any_trigger_column_updated(rules, trigger_cols, updated_cols)
         }
         _ => false,
     }
@@ -1044,9 +1232,11 @@ fn rewrite_trigger_expr_single_for_when_clause(
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
         Expr::Id(name) if !allow_non_trigger_qualified => {
-            let ident = normalize_ident(name.as_str());
+            let ident = normalize_ident(ctx.table.name.rules(), name.as_str());
             if table.get_column(&ident).is_some()
-                || ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&ident))
+                || ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &ident))
             {
                 crate::bail_parse_error!("no such column: {}", ident);
             }
@@ -1065,8 +1255,8 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ns.as_str());
-            let col = normalize_ident(col.as_str());
+            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
+            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
 
             if let Some(row) = TriggerRow::from_qualifier(&ns) {
                 let Some(registers) = ctx.row_registers(row) else {
@@ -1084,7 +1274,10 @@ fn rewrite_trigger_expr_single_for_when_clause(
                     };
                     return Ok(());
                 }
-                if ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&col)) {
+                if ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
+                {
                     *expr = Expr::register(rowid_register);
                     return Ok(());
                 }

@@ -14,9 +14,9 @@ use crate::translate::expr::expr_type::{
     type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
 };
 use crate::translate::expr::{
-    custom_operator_call, emit_operator_call_on_registers,
-    expr_contains_nondeterministic_scalar_function, translate_expr, translate_expr_no_constant_opt,
-    walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
+    custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
+    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+    WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
@@ -523,7 +523,7 @@ fn push_into_source_subquery(
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
     let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
-    if expr_contains_nondeterministic_scalar_function(expr, ctx.resolver)? {
+    if expr_is_nondeterministic(expr, ctx.resolver)? {
         push_new_subquery_column(expr, ctx, contains_aggregates);
     } else {
         rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
@@ -769,7 +769,7 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: Ident::new(format!(
+            name: Ident::internal(format!(
                 "window_minmax_{}_{}",
                 program.offset().as_offset_int(),
                 i
@@ -1260,6 +1260,7 @@ impl EmitWindow {
 
         // An ephemeral table used to buffer rows for the current frame
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             // TODO: Generating the name this way may cause collisions with real tables in the
             //  attached database. Other ephemeral tables are created similarly, so it's left
@@ -1471,7 +1472,7 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
+            buffer_table_name: buffer_table.name.key(),
             minmax,
         }));
 

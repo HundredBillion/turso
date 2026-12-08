@@ -9,6 +9,22 @@ use turso_sqlite::SqliteDialect;
 struct CustomTypesDialect;
 
 impl Dialect for CustomTypesDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,

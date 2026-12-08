@@ -10,7 +10,7 @@ use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::translate::collate::{first_collation, CollationSeq};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{expr_contains_nondeterministic_scalar_function, WalkControl};
+use crate::translate::expr::{expr_is_nondeterministic, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
@@ -222,6 +222,7 @@ fn synthesized_derived_table(
     columns: crate::alloc::Vec<crate::schema::Column>,
 ) -> BTreeTable {
     BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -996,6 +997,7 @@ pub(crate) fn plan_view(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                resolver.schema().ident_rules(),
                 None,
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),
@@ -1356,7 +1358,7 @@ fn validate_planned_node(
 /// fixed within one statement, so the shared helper treats them as
 /// deterministic, but a view keeps its rows across statements.
 fn changes_between_statements(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
-    if expr_contains_nondeterministic_scalar_function(expr, resolver)? {
+    if expr_is_nondeterministic(expr, resolver)? {
         return Ok(true);
     }
     let mut found = false;
@@ -2025,6 +2027,7 @@ mod tests {
 
     fn test_table() -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             "t".to_string(),
             crate::alloc::vec![],

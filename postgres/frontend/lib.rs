@@ -16,6 +16,8 @@ mod enum_labels;
 mod error;
 mod function_choice;
 mod functions;
+mod identifiers;
+mod namespaces;
 mod oids;
 mod open;
 mod operators;

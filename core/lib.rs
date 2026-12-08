@@ -117,6 +117,7 @@ use schema::Schema;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
+pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
 pub use translate::collate::{
     GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
     INDEX_PREDICATE_NOT_IMMUTABLE,
@@ -149,17 +150,17 @@ pub(crate) use database::{DatabaseCatalog, InitState};
 #[cfg(test)]
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
-    AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
-    CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
-    CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
-    DependentObject, Dialect, DialectChecks, DropColumn, DropIndex, DropSchema, DropSequence,
-    DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn,
-    RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqliteCatalog,
-    StatementTimes, TableText, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
+    CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
+    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
+    Dependent, DependentObject, Dialect, DialectChecks, DropColumn, DropIndex, DropSchema,
+    DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner,
+    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
+    SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
+    ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]

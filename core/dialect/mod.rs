@@ -27,12 +27,13 @@ pub use crate::functions::builtin::{
 };
 pub use crate::translate::schema::SqliteCatalog;
 pub use catalog::{
-    AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
-    CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
-    CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
-    DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
+    CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
+    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
+    Dependent, DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TableText,
+    TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 
@@ -130,6 +131,7 @@ impl dyn Dialect {
     pub fn new_schema(&self, enable_custom_types: bool) -> Result<Schema> {
         Ok(self
             .schema_builder(enable_custom_types)?
+            .ident_rules(self.ident_rules())
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
@@ -269,7 +271,7 @@ pub trait Dialect: Send + Sync + 'static {
     ///
     /// [`Dialect::new_schema`] finishes the schema.
     fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        crate::schema::builtin::schema_builder(enable_custom_types)
+        crate::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
@@ -289,6 +291,21 @@ pub trait Dialect: Send + Sync + 'static {
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         resolve_builtin_function(name, arg_count)
     }
+
+    /// Whether `func` is stable: while one statement runs, every call of
+    /// `func` with the same arguments returns the same value, and a call has
+    /// no side effects. The value can differ from one statement to the next.
+    /// Examples are a function that returns the time at which the statement
+    /// started and a function that reads a session setting.
+    ///
+    /// A function that is not stable is volatile: two calls in one statement
+    /// can return different values, as for a random number or a clock that
+    /// is read at each call.
+    ///
+    /// The engine asks only about a function that is not deterministic. It
+    /// can compute a stable call once and use the value in several places,
+    /// or compute the call several times where one value is expected.
+    fn is_stable_function(&self, func: &Func) -> bool;
 
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
@@ -398,6 +415,9 @@ pub trait Dialect: Send + Sync + 'static {
     fn returning_uses_table_name(&self) -> bool {
         true
     }
+
+    /// The rules that say when two names are the same name.
+    fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
     /// Whether a sequence named without a schema in an expression stored in
     /// the schema is bound to the schema it is found in when the expression
@@ -563,13 +583,11 @@ pub trait Dialect: Send + Sync + 'static {
         &[]
     }
 
-    /// The namespaces of a database that has never created or dropped one.
-    /// They have ids from 1 in this order and no rows until the first
-    /// CREATE SCHEMA or DROP SCHEMA creates the namespaces table, which then
-    /// stores them with the change.
+    /// The namespaces of a database whose catalog stores no namespaces,
+    /// with their ids.
     ///
     /// PostgreSQL has the schema public. SQLite has no namespaces.
-    fn default_namespaces(&self) -> &'static [&'static str] {
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[]
     }
 
@@ -833,6 +851,16 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
+    /// Whether the triggers that a statement fires at the same time run in
+    /// the order of their names.
+    ///
+    /// PostgreSQL runs them in the byte order of their names. SQLite runs the
+    /// triggers of a table from the newest to the oldest. The schema keeps a
+    /// quoted name of tursopg in lower case, so the order is the order of
+    /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
+    /// `a`.
+    fn fires_triggers_in_name_order(&self) -> bool;
+
     /// Whether CREATE TABLE AS declares a column of a registered type that
     /// keeps its stored value, such as a float, with the name of the type, as
     /// PostgreSQL keeps the type of each result column. By default it declares
@@ -982,6 +1010,15 @@ pub trait Dialect: Send + Sync + 'static {
     fn converts_values_before_not_null(&self) -> bool {
         false
     }
+
+    /// The function that stands for an assignment to NEW: the command
+    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
+    /// to the value, where `f` is this function. None when the dialect has no
+    /// such function, as SQLite has none.
+    ///
+    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
+    /// that assign to NEW.
+    fn trigger_assign_function(&self) -> Option<&'static str>;
 
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.

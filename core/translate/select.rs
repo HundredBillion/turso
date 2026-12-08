@@ -16,9 +16,9 @@ use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name,
-    expr_contains_function_that_changes_within_statement, expr_vector_size,
-    skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, QueryBindContext, WalkControl,
+    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
+    expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
+    QueryBindContext, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::insert::expr_contains_subquery;
@@ -773,7 +773,7 @@ fn finish_select_plan(
     {
         trace_stack!("bind_windows");
         for window_def in window_clause.iter() {
-            let name = normalize_ident(window_def.name.as_str());
+            let name = normalize_ident(resolver.schema().ident_rules(), window_def.name.as_str());
             let mut partition_by: Vec<_> = window_def
                 .window
                 .partition_by
@@ -801,7 +801,7 @@ fn finish_select_plan(
             //   not an error.
             if let Some(base) = &window_def.window.base {
                 if !named_windows.is_empty() {
-                    let base_name = normalize_ident(base.as_str());
+                    let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
                     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
                         crate::bail_parse_error!("no such window: {}", base_name);
                     };
@@ -851,6 +851,7 @@ fn finish_select_plan(
         // is dropped: it reports no error and computes no aggregate. The
         // first call that uses a window binds it (bind_named_window).
         let mut used_names = used_window_names(
+            program.ident_rules(),
             columns
                 .iter()
                 .filter_map(|column| match column {
@@ -1497,7 +1498,10 @@ fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool
 
 /// The names of the named windows that the window calls in `exprs` use,
 /// directly or as the base of an inline window.
-fn used_window_names<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<HashSet<String>> {
+fn used_window_names<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
+    exprs: impl Iterator<Item = &'a Expr>,
+) -> Result<HashSet<String>> {
     let mut names = HashSet::default();
     for expr in exprs {
         walk_expr(expr, &mut |expr: &Expr| -> Result<WalkControl> {
@@ -1511,7 +1515,7 @@ fn used_window_names<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<HashSe
                 Some(ast::Over::Window(window)) => window.base.as_ref(),
                 None => None,
             };
-            names.extend(name.map(|name| normalize_ident(name.as_str())));
+            names.extend(name.map(|name| normalize_ident(rules, name.as_str())));
             Ok(WalkControl::Continue)
         })?;
     }
@@ -1978,7 +1982,7 @@ fn check_distinct_on_can_run_after_the_sort(
     resolver: &Resolver,
 ) -> Result<()> {
     for result_column in plan.result_columns.iter() {
-        if expr_contains_function_that_changes_within_statement(&result_column.expr, resolver)? {
+        if expr_is_volatile(&result_column.expr, resolver)? {
             crate::bail_parse_error!(
                 "SELECT DISTINCT ON with a volatile function in the select list is not supported"
             );
@@ -2066,7 +2070,7 @@ fn check_sort_name_is_one_output_column(
     let Some(name) = bare_name(expr) else {
         return Ok(());
     };
-    let name = normalize_ident(name.as_str());
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     let mut columns_with_name = plan
         .result_columns
         .iter()
@@ -2206,17 +2210,19 @@ fn resolve_compound_order_by_expr(
 
     for plan in all_plans {
         if let ast::Expr::Id(name) = expr {
-            let normalized_name = normalize_ident(name.as_str());
+            let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(alias) = &result_column.alias {
-                    if normalize_ident(alias) == normalized_name {
+                    if normalize_ident(resolver.schema().ident_rules(), alias) == normalized_name {
                         return Ok((index, None));
                     }
                 }
             }
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(column_name) = result_column.name(&plan.table_references) {
-                    if normalize_ident(column_name) == normalized_name {
+                    if normalize_ident(resolver.schema().ident_rules(), column_name)
+                        == normalized_name
+                    {
                         return Ok((index, None));
                     }
                 }

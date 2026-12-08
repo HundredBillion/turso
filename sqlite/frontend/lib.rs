@@ -19,6 +19,24 @@ pub use typing::type_of as sqlite_type_of;
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        // The engine knows the date and time functions, which are the only
+        // functions of SQLite that are stable in a statement.
+        false
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -112,6 +130,21 @@ impl DialectChecks for SqliteDialect {
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_condition_type(
+        &self,
+        _construct: &str,
+        _condition: &ast::Expr,
+        _source: &dyn Fn() -> CastSource,
+        _domain: &dyn Fn() -> Option<String>,
+        _condition_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
     }
 }

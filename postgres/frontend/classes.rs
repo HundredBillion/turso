@@ -211,7 +211,7 @@ impl RelationClass {
     fn is_owned_by_column(&self, column: &str) -> bool {
         self.relownedbycolumn
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case(column))
+            .is_some_and(|owner| owner == column)
     }
 }
 
@@ -337,7 +337,7 @@ impl ClassCatalog {
                             .index_columns
                             .get(&(class.relnamespace, name.clone()))
                             .ok_or_else(invalid)?;
-                        if table_name.as_str() != table.name.to_ascii_lowercase() {
+                        if table_name.as_str() != table.name.key() {
                             return Err(invalid());
                         }
                         *count
@@ -437,7 +437,7 @@ impl ClassCatalog {
     /// The row of the relation that the engine's schema calls `name`.
     pub(crate) fn get_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&RelationClass> {
         self.oids_by_engine_name
-            .get(&(namespace, name.to_ascii_lowercase()))
+            .get(&(namespace, name.to_string()))
             .and_then(|oid| self.by_oid.get(oid))
     }
 
@@ -570,7 +570,7 @@ impl RelationSchemas {
                     .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
                     .map(move |index| {
                         (
-                            (ns, index.name.to_ascii_lowercase()),
+                            (ns, index.name.key()),
                             (index.table_name.clone(), index.columns.len()),
                         )
                     })
@@ -881,6 +881,22 @@ impl Catalog for PostgresCatalog {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
+        // FIXME: These two commands return before the catalog of SQLite sees
+        // them. A schema has no row in `sqlite_schema`, and the catalog of
+        // SQLite stores no namespaces, so it refuses both commands with an
+        // error. Every other command goes to it first, for its
+        // `sqlite_schema` rows, and gets its class rows below. A catalog
+        // that says for each command whether the catalog of SQLite has a
+        // part in it would replace this early return.
+        match cmd {
+            CatalogCmd::CreateSchema(schema) => {
+                return crate::namespaces::emit_create_schema(program, ctx, schema)
+            }
+            CatalogCmd::DropSchema(schema) => {
+                return crate::namespaces::emit_drop_schema(program, ctx, schema)
+            }
+            _ => {}
+        }
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {
@@ -1015,6 +1031,32 @@ impl Catalog for PostgresCatalog {
                     column.definition.col_name.as_str(),
                 )?;
             }
+            // PostgreSQL names the index of a UNIQUE constraint after the
+            // constraint. A foreign key and a CHECK have no class row.
+            CatalogCmd::AddConstraint(constraint) => {
+                let name = constraint
+                    .constraint_name
+                    .expect("the PostgreSQL translator names each constraint that it adds");
+                if let Some(index) = constraint.automatic_index {
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                        rows.new_relation(
+                            program,
+                            NewRelation {
+                                namespace: constraint.namespace,
+                                name,
+                                engine_name: Some(&index.name),
+                                kind: RelationKind::Index,
+                                table: Some(constraint.name),
+                                indexed_table: IndexedTable::Oid(table_oid),
+                            },
+                        )?;
+                    }
+                }
+                // As in PostgreSQL, this check comes after the check of the
+                // index name.
+                refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
+            }
             // Column metadata is derived from the schema by the virtual catalog.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
@@ -1112,6 +1154,42 @@ impl Catalog for PostgresCatalog {
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
     }
+}
+
+/// Fails as PostgreSQL does when table `table` of `namespace` has a constraint
+/// named `name`. ALTER TABLE ADD CONSTRAINT checks the name here. As in
+/// PostgreSQL, the engine checks the columns and the expression of the
+/// constraint before this check. This check also runs when the connection
+/// prepares the statement again from its text, without the checks of the
+/// session.
+fn refuse_constraint_name_of_table(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    name: &str,
+) -> turso_core::Result<()> {
+    // pg_constraint lists the constraints of the main database only.
+    if ctx.database_id != MAIN_DB_ID {
+        return Ok(());
+    }
+    let (_, of_table) = crate::catalog::pg_constraint_name_use(
+        ctx.connection,
+        &std::cell::OnceCell::new(),
+        namespace,
+        table.name.as_str(),
+        name,
+    );
+    if of_table {
+        return Err(sqlstate_error(
+            SQLSTATE_DUPLICATE_OBJECT,
+            format!(
+                "constraint \"{name}\" for relation \"{}\" already exists",
+                table.name.as_str()
+            ),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a column change that would change an existing view's width.
@@ -2004,6 +2082,7 @@ fn resolve_role(
 /// its name index.
 struct ClassTableCursors {
     writer: CatalogWriter,
+    name_collation: CollationSeq,
 }
 
 /// Opens the classes table of the main database for writing, or returns None
@@ -2014,8 +2093,12 @@ fn open_class_table_for_writing(
     schema: &Schema,
 ) -> turso_core::Result<Option<ClassTableCursors>> {
     Ok(
-        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?
-            .map(|writer| ClassTableCursors { writer }),
+        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?.map(|writer| {
+            ClassTableCursors {
+                writer,
+                name_collation: schema.ident_rules().collation(),
+            }
+        }),
     )
 }
 
@@ -2200,10 +2283,7 @@ fn emit_class_row_rename(
             row,
             vec![
                 (COLUMN_RELNAME, ClassValue::Text(new_name.to_string())),
-                (
-                    COLUMN_RELENGINENAME,
-                    ClassValue::Text(new_name.to_ascii_lowercase()),
-                ),
+                (COLUMN_RELENGINENAME, ClassValue::Text(new_name.to_string())),
             ],
         );
     });
@@ -2495,7 +2575,7 @@ impl ClassRenamed {
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.relname.clone_from(&self.new_name);
-            class.engine_name = Some(self.new_name.to_ascii_lowercase());
+            class.engine_name = Some(self.new_name.clone());
             classes.add(class);
         }
         Ok(())
@@ -2853,7 +2933,7 @@ fn emit_find_class_row_by(
                 rhs: name_reg,
                 target_pc: next,
                 flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::NOCASE,
+                collation: cursors.name_collation.clone(),
             });
         }
         ClassKey::RowidPrimaryKeyIndexOf(table_oid) => {

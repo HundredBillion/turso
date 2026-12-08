@@ -313,6 +313,17 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
+/// written so that `regclass` reads it back: each part is quoted where it
+/// needs quotes. A dot inside a part stays inside it.
+pub fn sequence_name_text(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| quote_identifier(part))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// `sql` with `schema` in front of the name that starts at byte
 /// offset `location`.
 pub fn qualify_name_at(sql: &str, location: usize, schema: &str) -> String {
@@ -329,8 +340,17 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
+/// Returns `sql` with `CONSTRAINT name` before the constraint that the ALTER
+/// TABLE ADD CONSTRAINT statement `sql` adds without a name. The constraint
+/// starts at the byte offset `location`.
+pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
+    let mut sql = sql.to_string();
+    sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));
+    sql
+}
+
 /// `sql`, a CREATE TABLE statement, with its serial or identity column
-/// `column` written out with its sequence `sequence`, the name the stored
+/// `column` written out with its sequence `sequence`, the parts of the name the stored
 /// text gives it. A serial column becomes what `serial` stands for: the
 /// integer type, NOT NULL and a DEFAULT of `nextval` of `sequence`. An
 /// identity column keeps its kind and gets a `SEQUENCE NAME` option. A table
@@ -339,7 +359,7 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
 pub fn write_out_serial_column(
     sql: &str,
     column: &str,
-    sequence: &str,
+    sequence: &[&str],
 ) -> Result<String, ParseError> {
     use pg_query::protobuf::node::Node;
     use pg_query::NodeRef;
@@ -376,12 +396,7 @@ pub fn write_out_serial_column(
         };
         let start = identity.location as usize;
         let end = identity_constraint_end(sql, start)?;
-        let name = match sequence.split_once('.') {
-            Some((schema, name)) => {
-                format!("{}.{}", quote_identifier(schema), quote_identifier(name))
-            }
-            None => quote_identifier(sequence),
-        };
+        let name = sequence_name_text(sequence);
         return Ok(format!(
             "{}GENERATED {kind} AS IDENTITY (SEQUENCE NAME {name}){}",
             &sql[..start],
@@ -408,7 +423,7 @@ pub fn write_out_serial_column(
     };
     let location = type_name.location as usize;
     let end = qualified_name_end(sql, location)?;
-    let sequence = sequence.replace('\'', "''");
+    let sequence = sequence_name_text(sequence).replace('\'', "''");
     Ok(format!(
         "{}{integer_type} NOT NULL DEFAULT nextval('{sequence}'){}",
         &sql[..location],
@@ -450,11 +465,9 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
 }
 
 /// The schema, if the statement names one, and name of the table being
-/// altered, when the statement is `ALTER TABLE t ADD COLUMN`. Returns None
-/// for all other statements.
-pub fn alter_table_add_column_table(
-    parse_result: &ParseResult,
-) -> Option<(Option<String>, String)> {
+/// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
+/// t ADD CONSTRAINT`. Returns None for all other statements.
+pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -468,7 +481,10 @@ pub fn alter_table_add_column_table(
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if AlterTableType::try_from(cmd.subtype).ok()? != AlterTableType::AtAddColumn {
+    if !matches!(
+        AlterTableType::try_from(cmd.subtype).ok()?,
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
+    ) {
         return None;
     }
     Some((

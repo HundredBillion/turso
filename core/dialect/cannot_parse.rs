@@ -14,6 +14,22 @@ use std::ops::Range;
 pub(crate) struct DialectThatCannotParse;
 
 impl Dialect for DialectThatCannotParse {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        crate::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
+        false
+    }
+
     fn type_of(
         &self,
         expr: &crate::ast::Expr,
@@ -97,6 +113,21 @@ impl DialectChecks for DialectThatCannotParse {
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_condition_type(
+        &self,
+        _construct: &str,
+        _condition: &ast::Expr,
+        _source: &dyn Fn() -> CastSource,
+        _domain: &dyn Fn() -> Option<String>,
+        _condition_type: &TypeRef,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
     }
 }

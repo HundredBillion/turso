@@ -39,6 +39,15 @@ type ProgramExecutionState = vdbe::ProgramExecutionState;
 type Row = vdbe::Row;
 type StepResult = vdbe::StepResult;
 
+/// Which parser reads the SQL text of a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlText {
+    /// The parser of the dialect of the database.
+    Dialect,
+    /// The SQLite parser: the text is the engine's own, in SQLite syntax.
+    Engine,
+}
+
 /// Classifies how a [`Statement`] participates in connection-level lifecycle
 /// and active-statement accounting.
 ///
@@ -268,6 +277,8 @@ pub struct Statement {
     /// Boxed because a `Cmd` is about 440 bytes, and most statements have no
     /// command here: each move of a statement copies all of its bytes.
     reprepare_cmd: Option<Box<Cmd>>,
+    /// The parser that reads the SQL text when the statement is prepared again.
+    sql_text: SqlText,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -362,6 +373,11 @@ impl Statement {
             nested_guard_active,
             analyze_refresh: None,
             reprepare_cmd: None,
+            sql_text: if origin.is_engine() {
+                SqlText::Engine
+            } else {
+                SqlText::Dialect
+            },
         })
     }
 
@@ -1003,19 +1019,15 @@ impl Statement {
         self.state.statement_times = Some(times);
     }
 
-    /// Moves the parent statement's immediate FK violation counter and error
-    /// into this subprogram so parent and child share one statement counter.
-    pub(crate) fn set_fk_immediate_violations(
-        &mut self,
-        count: isize,
-        violation: Option<LimboError>,
-    ) {
-        self.state.set_fk_immediate_violations(count, violation);
+    /// Moves the parent statement's immediate FK violation state into this
+    /// subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
+        self.state.set_fk_immediate_violations(violations);
     }
 
-    /// Moves this subprogram's immediate FK violation counter and error back
-    /// to the parent statement when the subprogram finishes.
-    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+    /// Moves this subprogram's immediate FK violation state back to the parent
+    /// statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {
         self.state.take_fk_immediate_violations()
     }
 
@@ -1232,6 +1244,10 @@ impl Statement {
         self.reprepare_cmd = Some(Box::new(cmd));
     }
 
+    pub(crate) fn read_sql_as(&mut self, sql_text: SqlText) {
+        self.sql_text = sql_text;
+    }
+
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
         let conn = self.connection.clone();
@@ -1247,7 +1263,7 @@ impl Statement {
             let cmd = match &self.reprepare_cmd {
                 Some(cmd) => Cmd::clone(cmd),
                 None => {
-                    let (cmd, _) = conn.parse_sql(&self.program.sql)?;
+                    let (cmd, _) = conn.parse_sql_as(&self.program.sql, self.sql_text)?;
                     cmd.expect("Same SQL string should be able to be parsed")
                 }
             };

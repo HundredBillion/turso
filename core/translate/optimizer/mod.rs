@@ -157,13 +157,15 @@ impl AvailableIndexes {
 
     fn btree_index_by_name(
         &self,
+        rules: &dyn crate::schema::ident::IdentRules,
         table_id: TableInternalId,
         index_name: &str,
     ) -> Option<Arc<Index>> {
         self.indexes_for_table(table_id)?
             .iter()
             .find(|index| {
-                index.name.eq_ignore_ascii_case(index_name) && index.index_method.is_none()
+                crate::schema::ident::same(rules, &index.name, index_name)
+                    && index.index_method.is_none()
             })
             .cloned()
     }
@@ -390,7 +392,10 @@ fn try_match_index_method_pattern(
             if let Some(ast::As::As(alias)) = alias {
                 result_columns.push(ResultSetColumn {
                     expr: (**e).clone(),
-                    alias: Some(normalize_ident(alias.as_str())),
+                    alias: Some(normalize_ident(
+                        resolver.schema().ident_rules(),
+                        alias.as_str(),
+                    )),
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
@@ -1886,7 +1891,7 @@ fn update_write_set_reason(
         if plan
             .indexes_to_update
             .iter()
-            .any(|updated| updated.name.eq_ignore_ascii_case(index.name.as_str()))
+            .any(|updated| updated.name.is(index.name.as_str()))
         {
             break 'requires Some(DmlSafetyReason::KeyMutation);
         }
@@ -1959,6 +1964,7 @@ pub(crate) fn write_set_plan(
     skip_null_key: bool,
 ) -> WriteSetPlan {
     let scratch_table = Arc::new(BTreeTable::new(
+        program.ident_rules(),
         0, // root_page, not relevant for ephemeral table definition
         "ephemeral_scratch".to_string(),
         crate::alloc::vec![],
@@ -2659,8 +2665,11 @@ fn enforce_indexed_by_hints(
                     );
                 }
                 // Verify the index exists and belongs to this table.
-                let forced_index =
-                    available_indexes.btree_index_by_name(table_ref.internal_id, idx_name);
+                let forced_index = available_indexes.btree_index_by_name(
+                    table_ref.table.ident_rules(),
+                    table_ref.internal_id,
+                    idx_name,
+                );
                 let Some(forced_index) = forced_index else {
                     crate::bail_parse_error!("no such index: {}", idx_name);
                 };
@@ -3045,26 +3054,14 @@ fn find_table_access_plan(
         )
     });
     let subquery_calls = count_subquery_calls_for_plan(
+        &planning_context,
         &best_plan,
         &access_methods_arena,
         &constraints_per_table,
-        table_references.joined_tables(),
-        where_clause,
-        subqueries,
         initial_input_cardinality,
-        params,
     )?;
-    let unmatched_right_rows_plans = plan_unmatched_right_rows(
-        resolver,
-        table_references,
-        where_clause,
-        subqueries,
-        &base_table_rows,
-        &best_plan,
-        available_indexes,
-        schema,
-        params,
-    )?;
+    let unmatched_right_rows_plans =
+        plan_unmatched_right_rows(&planning_context, &base_table_rows, &best_plan)?;
 
     Ok(Some(TableAccessPlan {
         access_methods: access_methods_arena,
@@ -3083,18 +3080,21 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
-#[expect(clippy::too_many_arguments)]
 fn plan_unmatched_right_rows(
-    resolver: &Resolver,
-    table_references: &TableReferences,
-    where_clause: &[WhereTerm],
-    subqueries: &[NonFromClauseSubquery],
+    planning_context: &JoinPlanningContext,
     base_table_rows: &[RowCountEstimate],
     best_plan: &JoinN,
-    available_indexes: &AvailableIndexes,
-    schema: &Schema,
-    params: &cost_params::CostModelParams,
 ) -> Result<Vec<Option<UnmatchedRightRowsPlan>>> {
+    let JoinPlanningContext {
+        resolver,
+        schema,
+        available_indexes,
+        table_references,
+        subqueries,
+        where_clause,
+        params,
+        ..
+    } = *planning_context;
     let table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
     let mut plans = vec![None; table_references.joined_tables().len()];
 
@@ -3171,7 +3171,11 @@ fn plan_unmatched_right_rows(
             let forced_index = match indexed {
                 ast::Indexed::IndexedBy(name) => Some(
                     available_indexes
-                        .btree_index_by_name(table.internal_id, name.as_str())
+                        .btree_index_by_name(
+                            table.table.ident_rules(),
+                            table.internal_id,
+                            name.as_str(),
+                        )
                         .expect("the main plan checked that the INDEXED BY index exists"),
                 ),
                 ast::Indexed::NotIndexed => None,
@@ -3218,14 +3222,9 @@ fn plan_unmatched_right_rows(
                 cost_limit: None,
                 // In SQLite, `WHERE_RIGHT_JOIN` mode disables automatic indexes.
                 allow_automatic_index: false,
-                resolver,
-                schema,
-                analyze_stats: &schema.analyze_stats,
-                available_indexes,
                 table_references: &tables_for_unmatched_rows,
-                subqueries,
                 where_clause: &where_clause_for_unmatched_rows,
-                params,
+                ..*planning_context
             },
             rhs_table: unmatched_table,
             rhs_constraints: &constraints_for_unmatched_rows,
@@ -4623,7 +4622,7 @@ fn ephemeral_index_build(
             let (pos, column) = btree.get_column(pk_name).ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "PRIMARY KEY column {pk_name} not found in table {}",
-                    btree.name.to_ascii_lowercase()
+                    btree.name.key()
                 ))
             })?;
             if ephemeral_columns.iter().all(|c| c.pos_in_table != pos) {
@@ -4646,7 +4645,7 @@ fn ephemeral_index_build(
         where_clause: None,
     };
     let ephemeral_index = Index {
-        name: Ident::new(format!(
+        name: Ident::internal(format!(
             "ephemeral_{}_{}",
             table_reference.table.legacy_name(),
             table_reference.internal_id

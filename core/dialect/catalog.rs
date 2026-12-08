@@ -78,6 +78,13 @@ pub trait Catalog: Send + Sync {
 
     /// Steps that read this catalog's own tables while a schema is loaded.
     /// The loader runs them after its own steps, at open and at reload.
+    ///
+    /// The engine has no table for namespaces. A catalog that accepts
+    /// [`CatalogCmd::CreateSchema`] stores the namespaces in a table of its
+    /// own, reads their `(id, name)` rows in a step, and gives them to
+    /// [`Schema::load_namespace_names`]. The catalog of a dialect that
+    /// supports namespaces must have such a step: the views of the schema
+    /// rows are built only when the namespaces have their names.
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         Vec::new()
     }
@@ -243,6 +250,7 @@ pub enum CatalogCmd<'a> {
     AlterColumn(AlterColumn<'a>),
     AddColumn(AddColumn<'a>),
     DropColumn(DropColumn<'a>),
+    AddConstraint(AddConstraint<'a>),
     CreateTrigger(CreateTrigger<'a>),
     DropTrigger(DropTrigger<'a>),
     CreateVirtualTable(CreateVirtualTable<'a>),
@@ -483,6 +491,22 @@ pub struct AddColumn<'a> {
     pub statement: &'a str,
 }
 
+/// A table that gets a new constraint. `table` is the table with the new
+/// constraint. A new UNIQUE constraint has an automatic index that enforces it.
+/// The statement creates the storage of that index before it gives this command
+/// to the catalog.
+#[derive(Debug, Clone, Copy)]
+pub struct AddConstraint<'a> {
+    pub namespace: NamespaceId,
+    pub name: &'a str,
+    pub table: &'a BTreeTable,
+    /// The name of the new constraint, None when the statement gave none.
+    pub constraint_name: Option<&'a str>,
+    /// The automatic index of a new UNIQUE constraint.
+    pub automatic_index: Option<&'a AutomaticIndex>,
+    pub statement: &'a str,
+}
+
 /// A table that loses a column. `table` is the table without it.
 #[derive(Debug, Clone, Copy)]
 pub struct DropColumn<'a> {
@@ -545,10 +569,11 @@ pub struct DropType<'a> {
     pub name: &'a str,
 }
 
-/// A new namespace of the main database, with the id that it gets.
+/// A new namespace of the main database. The catalog stores the namespace
+/// and puts its id, which is not 0, into the register `id_reg`.
 #[derive(Debug, Clone, Copy)]
 pub struct CreateSchema<'a> {
-    pub id: NamespaceId,
+    pub id_reg: usize,
     pub name: &'a str,
 }
 

@@ -127,6 +127,18 @@ impl Dialect for PostgresDialect {
         Ok((cmd, parser.offset()))
     }
 
+    // See the feature test_assign of turso_pg_parser.
+    #[cfg(feature = "test_assign")]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        Some(turso_pg_parser::translator::TEST_ASSIGN_FUNCTION)
+    }
+
+    // Only a test build has the marker function.
+    #[cfg(not(feature = "test_assign"))]
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
     fn parse_internal_column_definition(
         &self,
         sql: &str,
@@ -151,13 +163,19 @@ impl Dialect for PostgresDialect {
             else {
                 unreachable!("canonical_table_sql_ast returned a non-CREATE TABLE statement");
             };
-            let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+            let table = BTreeTable::from_create_table_ast(
+                &tbl_name,
+                &body,
+                root_page,
+                true,
+                self.ident_rules(),
+            )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     format!(
                         "PostgreSQL does not support WITHOUT ROWID table '{}'",
-                        table.name.to_ascii_lowercase()
+                        table.name.key()
                     ),
                     None,
                 ));
@@ -173,7 +191,13 @@ impl Dialect for PostgresDialect {
             .map_err(sql_parse_error)?;
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
-                let table = BTreeTable::from_create_table_ast(&tbl_name, &body, root_page, true)?;
+                let table = BTreeTable::from_create_table_ast(
+                    &tbl_name,
+                    &body,
+                    root_page,
+                    true,
+                    self.ident_rules(),
+                )?;
                 Ok(table)
             }
             _ => Err(sqlstate_error(
@@ -272,7 +296,8 @@ impl Dialect for PostgresDialect {
         &self,
         enable_custom_types: bool,
     ) -> Result<turso_core::schema::SchemaBuilder> {
-        let builder = turso_core::schema::builtin::schema_builder(enable_custom_types)?;
+        let builder =
+            turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
         if !enable_custom_types {
             return Ok(builder);
         }
@@ -283,6 +308,12 @@ impl Dialect for PostgresDialect {
         let options = crate::functions::register_functions(options);
         let options = crate::auth_functions::register_functions(options);
         register_catalog_modules(options)
+    }
+
+    fn is_stable_function(&self, func: &Func) -> bool {
+        // The functions of the frontend are extension functions to the
+        // engine.
+        matches!(func, Func::External(function) if crate::procs::is_stable(&function.name))
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -517,6 +548,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        crate::identifiers::PostgresIdentRules::get()
+    }
+
     fn relation_names_unique_across_kinds(&self) -> bool {
         true
     }
@@ -589,8 +624,8 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
-    fn default_namespaces(&self) -> &'static [&'static str] {
-        &["public"]
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
+        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -623,6 +658,15 @@ impl Dialect for PostgresDialect {
 
     fn generates_integer_primary_keys(&self) -> bool {
         false
+    }
+
+    // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
+    // byte order of their names: `tgname` has the collation C, so `"B"` and
+    // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
+    // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
+    // quoted name, as PostgreSQL does, makes this order the same.
+    fn fires_triggers_in_name_order(&self) -> bool {
+        true
     }
 
     /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.
@@ -839,6 +883,51 @@ impl DialectChecks for PostgresDialect {
                 None,
             ),
         })
+    }
+
+    fn check_condition_type(
+        &self,
+        construct: &str,
+        condition: &turso_core::ast::Expr,
+        source: &dyn Fn() -> turso_core::dialect::CastSource,
+        domain: &dyn Fn() -> Option<String>,
+        condition_type: &turso_core::dialect::TypeRef,
+    ) -> Result<()> {
+        crate::cast_planning::check_condition_type(
+            construct,
+            condition,
+            source,
+            domain,
+            condition_type,
+        )
+    }
+
+    /// PostgreSQL makes an index with the default btree operator class of the
+    /// type of each key column. It fails for a type that has no such class.
+    fn check_index_key_type(
+        &self,
+        column_type: &turso_core::dialect::TypeRef,
+        base_type: &turso_core::dialect::TypeRef,
+    ) -> Result<()> {
+        // FIXME(pg-catalog): Of the types that tursopg registers, json is the one that has no default btree operator class. An array of json has one. A lookup in pg_opclass replaces this.
+        let is_json = base_type.array_dimensions == 0
+            && matches!(
+                &base_type.identity,
+                turso_core::dialect::TypeIdentity::Registered(type_def)
+                    if type_def.is_builtin && type_def.stored_name() == "json"
+            );
+        if !is_json {
+            return Ok(());
+        }
+        let shown = match &column_type.identity {
+            turso_core::dialect::TypeIdentity::Registered(type_def) => type_def.display_name(),
+            turso_core::dialect::TypeIdentity::Name(name) => name,
+        };
+        Err(sqlstate_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("data type {shown} has no default operator class for access method \"btree\""),
+            None,
+        ))
     }
 }
 
@@ -3474,11 +3563,9 @@ impl SnapshotRows for PgConstraintTable {
 
             // FK constraints from foreign_keys
             for fk in &btree.foreign_keys {
-                let child_cols = fk.child_columns.join("_");
-                let conname = fk
-                    .constraint_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{table_name}_{child_cols}_fkey"));
+                let conname = fk.constraint_name.clone().unwrap_or_else(|| {
+                    crate::error::default_fk_constraint_name(table_name, &fk.child_columns)
+                });
 
                 let conkey: String = fk
                     .child_columns
@@ -3493,7 +3580,7 @@ impl SnapshotRows for PgConstraintTable {
                     .join(" ");
 
                 let confrelid = tbl_oid_map
-                    .get(&(fk.parent_namespace, fk.parent_table.to_ascii_lowercase()))
+                    .get(&(fk.parent_namespace, fk.parent_table.key()))
                     .copied()
                     .unwrap_or(0);
 
@@ -3598,6 +3685,34 @@ impl SnapshotRows for PgConstraintTable {
         }
         rows
     }
+}
+
+/// Returns two values from the rows of pg_constraint:
+/// - whether a constraint of the namespace `namespace` has the name `name`
+/// - whether one of those constraints belongs to the table `table` of that
+///   namespace
+///
+/// `rows` keeps the rows after the first read.
+pub(crate) fn pg_constraint_name_use(
+    conn: &Connection,
+    rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
+    namespace: NamespaceId,
+    table: &str,
+    name: &str,
+) -> (bool, bool) {
+    let rows = rows.get_or_init(|| PgConstraintTable::load_rows(conn));
+    let schema = conn.current_schema();
+    let namespace_oid = namespace_oid(&schema, namespace);
+    let table_oid = stored_relation_oid(&schema, namespace, table);
+    let mut in_namespace = false;
+    let mut of_table = false;
+    for constraint in rows.iter().map(Vec::as_slice).map(ConstraintRow::from_row) {
+        if constraint.name == name && constraint.namespace_oid == namespace_oid {
+            in_namespace = true;
+            of_table |= table_oid == Some(constraint.table_oid);
+        }
+    }
+    (in_namespace, of_table)
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -4295,6 +4410,8 @@ struct RelationRow {
 
 struct ConstraintRow<'a> {
     oid: i64,
+    name: &'a str,
+    namespace_oid: i64,
     kind: ConstraintKind,
     table_oid: i64,
     index_oid: i64,
@@ -4748,6 +4865,8 @@ impl RelationRow {
 impl<'a> ConstraintRow<'a> {
     // Zero-based positions in PgConstraintTable's SQL column order.
     const OID_COLUMN: usize = 0;
+    const NAME_COLUMN: usize = 1;
+    const NAMESPACE_OID_COLUMN: usize = 2;
     const KIND_COLUMN: usize = 3;
     const TABLE_OID_COLUMN: usize = 7;
     const INDEX_OID_COLUMN: usize = 9;
@@ -4758,6 +4877,12 @@ impl<'a> ConstraintRow<'a> {
     fn from_row(row: &'a [Value]) -> Self {
         Self {
             oid: row[Self::OID_COLUMN]
+                .as_int()
+                .expect("catalog OIDs are integers"),
+            name: row[Self::NAME_COLUMN]
+                .to_text()
+                .expect("catalog constraint names are text"),
+            namespace_oid: row[Self::NAMESPACE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
             kind: row[Self::KIND_COLUMN]
@@ -5372,9 +5497,7 @@ impl VirtualTableCursor for PgGetTableDefCursor {
             .run_with_row_callback_nonblock(|row| {
                 if let (Value::Text(name), Value::Text(sql)) = (row.get_value(0), row.get_value(1))
                 {
-                    // The row keeps the case that CREATE TABLE gave the
-                    // name. The lookup uses the normalized name.
-                    sql_map.insert(name.as_str().to_ascii_lowercase(), sql.as_str().to_string());
+                    sql_map.insert(name.as_str().to_string(), sql.as_str().to_string());
                 }
                 Ok(())
             })?
@@ -5513,12 +5636,8 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
                         fk.parent_columns.iter().map(String::as_str),
                     )
                 };
-                let parent_name = relation_name(
-                    conn,
-                    &schema,
-                    fk.parent_namespace,
-                    &fk.parent_table.to_ascii_lowercase(),
-                );
+                let parent_name =
+                    relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
                 let mut def =
                     format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
                 let on_update = ref_act_to_char(&fk.on_update);
@@ -5607,12 +5726,7 @@ fn visible_relation_oid(conn: &Connection, schema: &Schema, name: &str) -> Optio
 
 /// Whether the relation of `class` has the name `name`.
 fn is_named(class: &crate::classes::RelationClass, name: &str) -> bool {
-    // FIXME(pg-identifiers): The engine folds the name of a sequence to
-    // lowercase, so pg_class shows `ss` for `CREATE SEQUENCE "Ss"`, and the
-    // name written is not known. A sequence is found by its name in any case.
-    // PostgreSQL compares every name exactly.
     class.relname == name
-        || (class.relkind == RelationKind::Sequence && class.relname == name.to_ascii_lowercase())
 }
 
 fn constraint_column_list<'a>(
@@ -5794,7 +5908,7 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
             };
             let index = schema
                 .get_indices(namespace, &table_name)
-                .find(|index| index.name.eq_ignore_ascii_case(engine_name))
+                .find(|index| index.name.is(engine_name))
                 .expect("every index class row has an index in the schema");
             let for_constraint = index
                 .name
@@ -5887,7 +6001,7 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
             .columns
             .iter()
             .zip(&table.primary_key_columns)
-            .all(|(column, (name, _))| column.name.eq_ignore_ascii_case(name))
+            .all(|(column, (name, _))| column.name.as_str() == name)
 }
 
 // TODO: Fix tests to use correct API
