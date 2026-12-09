@@ -3319,3 +3319,44 @@ fn declared_return_type_of_extension_functions_matches_what_they_return() {
         );
     }
 }
+
+#[test]
+fn vacuum_keeps_functions_that_have_several_argument_counts() {
+    let conn = connection(
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::Exact(1),
+                    true,
+                    Nine,
+                )
+                .unwrap(),
+            )
+            .extension_function(
+                ExternalFunc::new_native_scalar(
+                    "native_overload".into(),
+                    FunctionArity::Exact(2),
+                    true,
+                    Nine,
+                )
+                .unwrap(),
+            ),
+    );
+    // VACUUM INTO replays the schema on a new connection. The schema calls
+    // the function, so that connection must get both registrations.
+    conn.execute("CREATE TABLE t(x CHECK (native_overload(x) = native_overload(x, 1)))")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("vacuum-into.db");
+    conn.execute(format!("VACUUM INTO '{}'", output.display()))
+        .unwrap();
+    assert_eq!(
+        conn.prepare("SELECT x FROM t")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(1)]]
+    );
+}

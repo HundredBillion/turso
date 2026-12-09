@@ -17,6 +17,7 @@ mod custom_types_removed;
 mod database;
 mod database_leak;
 mod database_open;
+mod read_only;
 mod dialect;
 mod expr_depth_stack_overflow;
 mod external_apis;

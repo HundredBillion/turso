@@ -2251,6 +2251,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.refuse_read_only_checkpoint(crate::MAIN_DB_ID, &self.pager.load())?;
         // Checkpointing invalidates this connection's cursors and page cache,
         // which breaks any statement suspended mid-execution, so refuse to run
         // while statements are active — same rule as PRAGMA wal_checkpoint.
@@ -2302,6 +2303,24 @@ impl Connection {
                 .load()
                 .blocking_checkpoint(mode, self.get_sync_mode())
         }
+    }
+
+    /// Refuses a checkpoint of the database `database` when this connection
+    /// cannot write it and the WAL has frames that are not in the database
+    /// file yet. The checkpoint would write them into the file. SQLite also
+    /// refuses this. With no frames to copy, the checkpoint writes nothing.
+    pub(crate) fn refuse_read_only_checkpoint(&self, database: usize, pager: &Pager) -> Result<()> {
+        if !self.is_readonly(database) {
+            return Ok(());
+        }
+        let has_frames_to_copy = self.mv_store_for_db(database).is_some()
+            || pager
+                .wal()
+                .is_some_and(|wal| wal.get_max_frame_in_wal() > wal.backfill_frame());
+        if has_frames_to_copy {
+            return Err(LimboError::ReadOnly);
+        }
+        Ok(())
     }
 
     /// Close a connection and checkpoint. Fails with `StatementsInProgress`
