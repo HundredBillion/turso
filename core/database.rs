@@ -5,6 +5,7 @@
 
 mod readonly;
 use crate::ast;
+use crate::connection::CompiledFlag;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
@@ -3311,6 +3312,9 @@ impl Database {
                 "connection pager has not completed authentication".into(),
             ));
         }
+        // The connection shares the maps of the built-in symbols until it
+        // changes one of them.
+        let syms = self.builtin_syms.read().clone();
         let conn = Arc::new(Connection {
             db: self.clone(),
             main_readonly: readonly,
@@ -3327,7 +3331,7 @@ impl Database {
             last_insert_rowid: AtomicI64::new(0),
             changes: AtomicI64::new(0),
             total_changes: AtomicI64::new(0),
-            syms: parking_lot::RwLock::new(SymbolTable::new()),
+            syms: parking_lot::RwLock::new(syms),
             _shared_cache: false,
             cache_size: AtomicI32::new(default_cache_size),
             next_page_size: AtomicU32::new(0),
@@ -3345,13 +3349,13 @@ impl Database {
             qualifiers: crate::Qualifiers::default(),
             search_path: RwLock::new(None),
             has_non_main_pagers: AtomicBool::new(false),
-            query_only: AtomicBool::new(false),
-            tx_read_only: AtomicBool::new(false),
+            query_only: CompiledFlag::new(false),
+            tx_read_only: CompiledFlag::new(false),
             vdbe_trace: AtomicBool::new(false),
-            dml_require_where: AtomicBool::new(false),
-            count_changes: AtomicBool::new(false),
+            dml_require_where: CompiledFlag::new(false),
+            count_changes: CompiledFlag::new(false),
             fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
-            dqs_dml: AtomicBool::new(true),
+            dqs_dml: CompiledFlag::new(true),
             sequence_inner_retries: AtomicU64::new(0),
             #[cfg(feature = "test_helper")]
             test_nondet_counter: AtomicI64::new(0),
@@ -3379,19 +3383,19 @@ impl Database {
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
-            full_column_names: AtomicBool::new(false),
-            short_column_names: AtomicBool::new(true),
+            full_column_names: CompiledFlag::new(false),
+            short_column_names: CompiledFlag::new(true),
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::connection::AtomicSubqueryUnnestingMode::new(
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(self.can_load_extensions()),
-            fk_pragma: AtomicBool::new(false),
+            fk_pragma: CompiledFlag::new(false),
             namespace_being_dropped: RwLock::new(None),
-            defer_fk_pragma: AtomicBool::new(false),
+            defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
-            triggers_enabled: AtomicBool::new(true),
-            writes_stored_values: AtomicBool::new(false),
+            triggers_enabled: CompiledFlag::new(true),
+            writes_stored_values: CompiledFlag::new(false),
             n_active_writes: AtomicI32::new(0),
             n_active_root_statements: AtomicI32::new(0),
             n_active_blob_statements: AtomicI32::new(0),
@@ -3401,8 +3405,8 @@ impl Database {
             statement_activity: Arc::new(Mutex::new(
                 crate::connection::StatementActivity::default(),
             )),
-            check_constraints_pragma: AtomicBool::new(false),
-            automatic_index_pragma: AtomicBool::new(true),
+            check_constraints_pragma: CompiledFlag::new(false),
+            automatic_index_pragma: CompiledFlag::new(true),
             vtab_txn_states: RwLock::new(HashSet::default()),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
@@ -3415,9 +3419,6 @@ impl Database {
         });
         self.n_connections
             .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
-        let builtin_syms = self.builtin_syms.read();
-        // add built-in extensions symbols to the connection to prevent having to load each time
-        conn.syms.write().extend(&builtin_syms);
         Ok(conn)
     }
 

@@ -93,11 +93,7 @@ impl<'a> CatalogContext<'a> {
             dialect,
             database_scope: RefCell::new(None),
             has_temp_schema,
-            search_order: qualifiers
-                .search_order(search_path)
-                .into_iter()
-                .map(|namespace| namespace.target)
-                .collect(),
+            search_order: qualifiers.search_order_targets(search_path),
         }
     }
 
@@ -184,6 +180,23 @@ impl<'a> CatalogContext<'a> {
                 .resolve_function(func_name, arg_count)
                 .map(Func::External)),
         }
+    }
+
+    /// The function a typed call runs.
+    pub fn resolve_function_id(
+        &self,
+        function: ast::FunctionId,
+        arg_count: usize,
+    ) -> Result<Func, LimboError> {
+        self.symbol_table
+            .resolve_function_id(function, arg_count)
+            .map(Func::External)
+            .ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "no function for id {} with {arg_count} arguments",
+                    function.0
+                ))
+            })
     }
 
     pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {

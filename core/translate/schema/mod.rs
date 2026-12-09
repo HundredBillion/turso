@@ -608,6 +608,11 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
+        ast::Expr::TypedCall { args, .. } => {
+            for arg in args {
+                validate_check_types_in_expr(arg, columns, resolver)?;
+            }
+        }
         // The child expressions of these variants are not checked. SQLite accepts
         // a CHECK with a mismatched comparison inside them, so databases that hold
         // such a CHECK must still open and vacuum.
@@ -628,6 +633,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Qualified(_, _)
         | ast::Expr::DoublyQualified(_, _, _)
         | ast::Expr::Literal(_)
+        | ast::Expr::TypedConst { .. }
         | ast::Expr::Parameter(_)
         | ast::Expr::Register { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
@@ -1562,8 +1568,7 @@ pub fn translate_create_table(
         resolver.resolve_namespace_for_create(&tbl_name)?
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     let normalized_tbl_name =
         normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
@@ -1805,6 +1810,9 @@ pub fn translate_create_table(
     resolver.with_schema(database_id, |schema| {
         table.resolve_types_and_domains(schema)
     })?;
+    for column in table.columns_mut().iter_mut() {
+        column.bind_default(resolver)?;
+    }
     for column in table.columns() {
         check_default_type(column, resolver)?;
     }
@@ -1964,7 +1972,7 @@ pub fn translate_create_table(
 
 /// Asks the dialect whether the DEFAULT of `column` can be written to it.
 pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result<()> {
-    let Some(default) = column.default.as_deref() else {
+    let Some(default) = column.bound_default() else {
         return Ok(());
     };
     if column.ty_str.is_empty() {
@@ -2010,8 +2018,7 @@ pub fn translate_create_schema(
     {
         bail_parse_error!("schema {normalized_name} already exists");
     }
-    let schema_version = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(MAIN_DB_ID, schema_version)?;
+    let schema_version = program.begin_write_on_database(MAIN_DB_ID, resolver)?;
 
     let id_reg = program.alloc_register();
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
@@ -2053,8 +2060,7 @@ pub fn translate_drop_schema(
     let Some(id) = resolver.with_schema(MAIN_DB_ID, |s| s.namespace_named(&normalized_name)) else {
         bail_parse_error!("no such schema: {normalized_name}");
     };
-    let schema_version = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(MAIN_DB_ID, schema_version)?;
+    let schema_version = program.begin_write_on_database(MAIN_DB_ID, resolver)?;
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver.catalog.dialect.catalog().emit(
@@ -2338,8 +2344,7 @@ pub fn translate_drop_table(
         &normalize_ident(resolver.schema().ident_rules(), name),
     );
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let Some(table) = resolver.with_schema(database_id, |s| s.get_table(namespace.id, name)) else {
         if if_exists {

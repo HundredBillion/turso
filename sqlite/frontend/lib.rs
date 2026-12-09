@@ -4,14 +4,16 @@
 //! SQL and `sqlite_schema` rows are canonical SQLite text, parsed with the
 //! SQLite parser.
 
+mod expanded_sql;
 mod typing;
 
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 use turso_core::dialect::{CastSource, TypeRef};
 use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
-use turso_core::{ast, Dialect, DialectChecks, Result};
-use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
+use turso_core::{ast, Dialect, DialectChecks, DialectTyping, Result};
+use turso_parser::parser::Parser;
 
+pub use expanded_sql::expanded_sql;
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub use typing::type_of as sqlite_type_of;
 
@@ -29,6 +31,12 @@ impl Dialect for SqliteDialect {
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        // CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP are literals of
+        // their own in the syntax tree. SQLite has no other such keyword.
+        false
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -63,24 +71,50 @@ impl Dialect for SqliteDialect {
         Ok(Parser::new(sql.as_bytes()).parse_column_definition(true)?)
     }
 
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>> {
-        let mut markers = Vec::new();
-        for token in Lexer::new(sql.as_bytes()) {
-            let token = token?;
-            if token.token_type == TokenType::TK_VARIABLE {
-                let start = token.value.as_ptr() as usize - sql.as_ptr() as usize;
-                markers.push(start..start + token.value.len());
-            }
-        }
-        Ok(markers)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
 
     fn checks(&self) -> &dyn DialectChecks {
         self
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+/// SQLite types expressions during code generation, with no dialect types.
+impl DialectTyping for SqliteDialect {
+    fn type_expr(&self, _expr: &mut ast::Expr, _context: &dyn ast::TypingContext) -> Result<()> {
+        Ok(())
+    }
+
+    fn function(&self, _function: ast::FunctionId) -> turso_core::dialect::FunctionInfo {
+        unreachable!("SqliteDialect writes no typed calls")
+    }
+
+    // SQLite has no dialect types, so the engine's rules type every part.
+    fn untyped(&self, _part: turso_core::dialect::Untyped) -> Result<()> {
+        Ok(())
+    }
+
+    fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
+        None
+    }
+
+    fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
+        unreachable!("SqliteDialect assigns no dialect types")
+    }
+
+    fn coerce(
+        &self,
+        _expr: &ast::Expr,
+        _from: ast::DialectType,
+        _to: ast::DialectType,
+        _context: turso_core::dialect::CastContext,
+        _engine: &dyn ast::TypingContext,
+    ) -> Option<ast::Expr> {
+        unreachable!("SqliteDialect assigns no dialect types")
     }
 }
 

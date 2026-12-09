@@ -77,6 +77,7 @@ impl OpenOptions {
 #[derive(Clone, Default)]
 pub struct NativeExtensions {
     pub functions: Vec<Arc<ExternalFunc>>,
+    pub functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
     modules: Vec<(String, Arc<crate::ext::VTabImpl>)>,
     overlays: Vec<(String, Arc<crate::ext::VTabImpl>)>,
 }
@@ -87,8 +88,11 @@ impl NativeExtensions {
         for function in &self.functions {
             syms.insert_function(function.name.clone(), function.clone());
         }
+        for (id, function) in &self.functions_by_id {
+            Arc::make_mut(&mut syms.functions_by_id).insert(*id, function.clone());
+        }
         for (name, module) in &self.modules {
-            syms.vtab_modules.insert(name.clone(), module.clone());
+            Arc::make_mut(&mut syms.vtab_modules).insert(name.clone(), module.clone());
             if module.module_kind == VTabKind::TableValuedFunction {
                 db.register_virtual_table(crate::vtab::VirtualTable::function(
                     db.dialect().as_ref(),
@@ -99,7 +103,10 @@ impl NativeExtensions {
         }
         for (name, module) in &self.overlays {
             let overlay = crate::vtab::VirtualTable::overlay(db.dialect().as_ref(), name, module)?;
-            if syms.table_overlays.insert(name.clone(), overlay).is_some() {
+            if Arc::make_mut(&mut syms.table_overlays)
+                .insert(name.clone(), overlay)
+                .is_some()
+            {
                 return Err(crate::LimboError::InvalidArgument(format!(
                     "the table {name} has two overlays"
                 )));

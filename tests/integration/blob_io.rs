@@ -7,7 +7,7 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
-use turso_core::{Dialect, DialectChecks};
+use turso_core::{Dialect, DialectChecks, DialectTyping};
 use turso_sqlite::SqliteDialect;
 
 use turso_core::ast::Privilege;
@@ -888,6 +888,10 @@ impl Dialect for SecretTableDialect {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
 
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
         false
     }
@@ -922,18 +926,15 @@ impl Dialect for SecretTableDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 

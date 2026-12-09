@@ -1571,7 +1571,7 @@ pub fn op_vcreate(
         &conn.syms.read(),
     )?;
     {
-        conn.syms.write().vtabs.insert(table_name, table);
+        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -1791,7 +1791,7 @@ pub fn op_vdestroy(
     load_insn!(VDestroy { db: _, table_name }, insn);
     let conn = connection.clone();
     {
-        let Some(vtab) = conn.syms.write().vtabs.remove(table_name) else {
+        let Some(vtab) = Arc::make_mut(&mut conn.syms.write().vtabs).remove(table_name) else {
             mark_unlikely();
             return Err(crate::LimboError::InternalError(
                 "Could not find Virtual Table to Destroy".to_string(),
@@ -5434,7 +5434,6 @@ pub fn op_auto_commit(
     // checking the main DB is sufficient to choose the MVCC vs WAL path.
     let mv_store = connection.mv_store();
     let conn = connection.clone();
-    let fk_on = conn.foreign_keys_enabled();
     let had_autocommit = conn.auto_commit.load(Ordering::SeqCst); // true, not in tx
 
     // Drive any multi-step commit/rollback that's already in progress.
@@ -5450,25 +5449,11 @@ pub fn op_auto_commit(
             *rollback,
         );
         let res = state.done_or_suspend(res);
-        // Only clear after a final, successful non-rollback COMMIT.
-        if fk_on
-            && !*rollback
-            && matches!(
-                res,
-                Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
-            )
-        {
-            conn.clear_deferred_foreign_key_violations();
-        }
         if matches!(
             res,
             Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
         ) {
-            if !*rollback {
-                conn.index_methods_on_transaction_committed();
-            }
-            conn.clear_tx_poison();
-            conn.clear_named_savepoints();
+            conn.finish_transaction(pager, *rollback)?;
         }
         return res;
     }
@@ -5627,26 +5612,7 @@ pub fn op_auto_commit(
         IOResult::Done(_) => InsnFunctionStepResult::Done,
         IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
     };
-
-    if mv_store.is_none() {
-        // A stale savepoint with the same name from a previous transaction
-        // can be matched by a future ROLLBACK TO and undo unrelated pages.
-        // See fuzz regression in `named_savepoint_differential_fuzz`.
-        conn.clear_pager_savepoints(pager)?;
-    }
-
-    // Clear deferred FK counters only after FINAL success of COMMIT/ROLLBACK.
-    if fk_on {
-        conn.clear_deferred_foreign_key_violations();
-    }
-
-    // Reset CDC transaction ID after successful COMMIT or ROLLBACK.
-    conn.set_cdc_transaction_id(-1);
-    if matches!(tx_op, TxOp::Commit) {
-        conn.index_methods_on_transaction_committed();
-    }
-    conn.clear_tx_poison();
-    conn.clear_named_savepoints();
+    conn.finish_transaction(pager, *rollback)?;
 
     Ok(res)
 }
@@ -6133,6 +6099,22 @@ pub fn op_reset_count(
     let ntotal_change = state.n_total_change.swap(0, Ordering::SeqCst);
     connection.set_changes(nchange);
     connection.add_total_changes(ntotal_change);
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub fn op_expire(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    if !matches!(insn, Insn::Expire) {
+        panic!("Expected Insn::Expire, got {insn:?}");
+    }
+
+    connection.bump_prepare_context_generation();
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -11815,10 +11797,7 @@ pub fn op_sequence(
         },
         insn
     );
-    let cursor_seq = state
-        .cursor_seqs
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid");
+    let cursor_seq = state.cursor_seq_mut(*cursor_id);
     let seq_num = *cursor_seq;
     *cursor_seq += 1;
     state.registers.set_int(*target_reg, seq_num);
@@ -11841,10 +11820,7 @@ pub fn op_sequence_test(
         },
         insn
     );
-    let cursor_seq = state
-        .cursor_seqs
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid");
+    let cursor_seq = state.cursor_seq_mut(*cursor_id);
     let was_zero = *cursor_seq == 0;
     *cursor_seq += 1;
     state.pc = if was_zero {

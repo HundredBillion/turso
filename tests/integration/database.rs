@@ -1048,6 +1048,10 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_core::schema::ident::SqliteIdentRules::get()
         }
 
+        fn is_value_keyword(&self, _word: &str) -> bool {
+            false
+        }
+
         fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
             false
         }
@@ -1078,17 +1082,14 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
         }
 
-        fn parameter_marker_ranges(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-            turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-        }
-
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
         }
         fn checks(&self) -> &dyn turso_core::DialectChecks {
+            &SqliteDialect
+        }
+
+        fn typing(&self) -> &dyn turso_core::DialectTyping {
             &SqliteDialect
         }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {

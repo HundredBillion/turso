@@ -169,8 +169,7 @@ pub fn translate_create_trigger(
         );
     }
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
 
     // Temp-backed triggers follow SQLite's looser name-resolution rules and may
@@ -300,8 +299,8 @@ pub fn translate_create_trigger(
 }
 
 /// Checks the assignments to NEW in the commands of a trigger. Only a BEFORE
-/// INSERT trigger can set a column of NEW, and only a column that is not the
-/// rowid and not a generated column.
+/// INSERT or BEFORE UPDATE trigger can set a column of NEW, and only a column
+/// that is not the rowid and not a generated column.
 fn validate_trigger_assignments(
     time: Option<ast::TriggerTime>,
     event: &ast::TriggerEvent,
@@ -314,9 +313,13 @@ fn validate_trigger_assignments(
             continue;
         };
         let is_before = matches!(time, None | Some(ast::TriggerTime::Before));
-        if !is_before || *event != ast::TriggerEvent::Insert {
+        let has_new = matches!(
+            event,
+            ast::TriggerEvent::Insert | ast::TriggerEvent::Update | ast::TriggerEvent::UpdateOf(_)
+        );
+        if !is_before || !has_new {
             bail_parse_error!(
-                "only a BEFORE INSERT trigger can set NEW.{}",
+                "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
                 column.as_str()
             );
         }
@@ -478,6 +481,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::FieldAccess { .. }
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
+                | ast::Expr::TypedCall { .. }
                 | ast::Expr::MergedColumn(..)
                 | ast::Expr::Id(..)
                 | ast::Expr::Column { .. }
@@ -486,6 +490,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::IsNull(..)
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
+                | ast::Expr::TypedConst { .. }
                 | ast::Expr::Name(..)
                 | ast::Expr::NotNull(..)
                 | ast::Expr::Parenthesized(..)
@@ -645,8 +650,7 @@ pub fn translate_drop_trigger(
 ) -> Result<()> {
     let namespace = resolver.resolve_existing_trigger(trigger_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
     let normalized_trigger_name =
         normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());

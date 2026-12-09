@@ -17,6 +17,8 @@ pub enum TypeResolution {
     Created,
     /// A type that the statement drops, which may not exist.
     Dropped,
+    /// The type that a cast names, written with `dimensions` array brackets.
+    CastTarget { dimensions: usize },
 }
 
 /// Gives the key of the user type that `schema.name` means, or None.
@@ -85,9 +87,17 @@ impl PostgreSQLTranslator {
         &self,
         type_name: &pg_query::protobuf::TypeName,
     ) -> Result<WrittenType, ParseError> {
+        self.read_type_name_as(type_name, TypeResolution::Existing)
+    }
+
+    pub(super) fn read_type_name_as(
+        &self,
+        type_name: &pg_query::protobuf::TypeName,
+        resolution: TypeResolution,
+    ) -> Result<WrittenType, ParseError> {
         let location = usize::try_from(type_name.location).ok();
         let dimensions = type_name.array_bounds.len();
-        let base = match self.resolve(&type_name.names, location, TypeResolution::Existing)? {
+        let base = match self.resolve(&type_name.names, location, resolution)? {
             Some(key) => key,
             None => {
                 let name = object_name(&type_name.names, is_default_schema, "type")?;
@@ -151,7 +161,11 @@ impl PostgreSQLTranslator {
             [schema, name] => (Some(schema.as_str()), name),
             _ => return Ok(None),
         };
-        if schema.is_some_and(is_pg_catalog) && resolution != TypeResolution::Created {
+        let needs_no_key = match resolution {
+            TypeResolution::Existing | TypeResolution::Dropped => true,
+            TypeResolution::Created | TypeResolution::CastTarget { .. } => false,
+        };
+        if schema.is_some_and(is_pg_catalog) && needs_no_key {
             return Ok(None);
         }
         let key = resolver(schema, name, resolution)?;
@@ -201,7 +215,7 @@ pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
             .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// The Turso type that a CAST to `written` names.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -228,7 +242,7 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
+        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -249,7 +263,7 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("VARCHAR", _) => "varchar",
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
-        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
+        ("TEXT", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
         _ => pg_type,

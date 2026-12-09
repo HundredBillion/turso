@@ -369,7 +369,7 @@ fn policy_for(
     table_name: &str,
     command: Command,
 ) -> Policy {
-    let table_name = normalize_ident(schema.ident_rules(), table_name);
+    let table_name = schema.ident_rules().key(table_name);
     if bypass_rls
         || !dialect.table_rls_enabled(schema, namespace, &table_name)
         || dialect
@@ -770,8 +770,7 @@ pub(crate) fn translate_access_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let schema = resolver.schema();
-    program.begin_write_on_database(MAIN_DB_ID, schema.schema_version)?;
+    program.begin_write_on_database(MAIN_DB_ID, resolver)?;
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
     resolver
         .catalog
@@ -978,6 +977,10 @@ mod tests {
             crate::schema::ident::SqliteIdentRules::get()
         }
 
+        fn is_value_keyword(&self, _word: &str) -> bool {
+            false
+        }
+
         fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
             false
         }
@@ -1009,15 +1012,15 @@ mod tests {
             DialectThatCannotParse.parse_internal_column_definition(sql)
         }
 
-        fn parameter_marker_ranges(&self, sql: &str) -> crate::Result<Vec<std::ops::Range<usize>>> {
-            DialectThatCannotParse.parameter_marker_ranges(sql)
-        }
-
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(DialectThatCannotParse)
         }
 
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {
+            &DialectThatCannotParse
+        }
+
+        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
             &DialectThatCannotParse
         }
 

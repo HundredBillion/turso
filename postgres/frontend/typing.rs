@@ -9,11 +9,14 @@ use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, Wi
 use turso_core::schema::{Schema, TypeDef};
 use turso_core::sync::Arc;
 use turso_core::{Numeric, Value};
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
+        ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
+        ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -159,8 +162,26 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
         },
         ast::Literal::CurrentDate => registered(typer, "date"),
         ast::Literal::CurrentTimestamp => registered(typer, "timestamptz"),
+        // FIXME(pg-aggregate-argument-cast): PostgreSQL gives a role keyword
+        // the type name (transformSQLValueFunction in parse_expr.c). tursopg
+        // gives it text, the type that the functions that ran these keywords
+        // returned, because a call that casts an argument of type name to
+        // text fails inside an aggregate, such as sum(length(n)) for a name
+        // column. The type name replaces text when that call works.
+        ast::Literal::Keyword(word) if RoleKeyword::from_word(word).is_some() => {
+            ExprType::Builtin(BuiltinType::Text)
+        }
         ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
+}
+
+/// The engine's type for pg_type oid `ty`, looked up by its typname.
+// FIXME(pg-catalog): exists only because the hand-written type_of still runs on
+// typed nodes and the schema registers types by name. Remove it with type_of
+// once the typer types every node.
+fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
+    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
+    registered(typer, row.typname)
 }
 
 fn registered(typer: &ExprTyper, name: &str) -> ExprType {

@@ -159,8 +159,7 @@ pub fn translate_create_index(
     let opts = ProgramBuilderOpts::new(5, 40, 5);
     program.extend(&opts);
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     if schema::relation_name_is_taken(resolver, namespace, &idx_name, if_not_exists)? {
         return Ok(());
@@ -458,7 +457,7 @@ pub(crate) fn check_index_key_column_type(
 ) -> crate::Result<()> {
     let schema = catalog.schema();
     // A column without a declared type holds values of any type.
-    let CastSource::Typed(base_type) =
+    let CastSource::Typed(base_type, _) =
         dialect_cast_source(column_type(column, table.is_strict, schema), schema)
     else {
         return Ok(());
@@ -874,8 +873,7 @@ pub fn translate_reindex(
     let mut write_databases = Vec::new();
     for (namespace, _, _) in &targets {
         if !write_databases.contains(&namespace.database_id) {
-            let schema_cookie = resolver.with_schema(namespace.database_id, |s| s.schema_version);
-            program.begin_write_on_database(namespace.database_id, schema_cookie)?;
+            program.begin_write_on_database(namespace.database_id, resolver)?;
             write_databases.push(namespace.database_id);
         }
     }
@@ -1446,8 +1444,7 @@ pub fn translate_drop_index(
         )));
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     // Find the index in Schema
     let maybe_index = resolver.with_schema(database_id, |s| {

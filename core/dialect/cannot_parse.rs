@@ -5,11 +5,10 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
+use crate::dialect::{CastSource, Dialect, DialectChecks, DialectTyping, TypeRef};
 use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
-use std::ops::Range;
 
 pub(crate) struct DialectThatCannotParse;
 
@@ -24,6 +23,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
     }
 
     fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
@@ -54,16 +57,54 @@ impl Dialect for DialectThatCannotParse {
         Err(asked_to_parse(sql))
     }
 
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>> {
-        Err(asked_to_parse(sql))
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(DialectThatCannotParse)
     }
 
     fn checks(&self) -> &dyn DialectChecks {
         self
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+
+/// This dialect parses no statement, so it types no expression.
+impl DialectTyping for DialectThatCannotParse {
+    fn type_expr(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _context: &dyn crate::ast::TypingContext,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
+        unreachable!("DialectThatCannotParse writes no typed calls")
+    }
+
+    fn untyped(&self, _part: crate::dialect::Untyped) -> Result<()> {
+        Ok(())
+    }
+
+    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
+        None
+    }
+
+    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
+        unreachable!("DialectThatCannotParse assigns no dialect types")
+    }
+
+    fn coerce(
+        &self,
+        _expr: &crate::ast::Expr,
+        _from: crate::ast::DialectType,
+        _to: crate::ast::DialectType,
+        _context: crate::dialect::CastContext,
+        _engine: &dyn crate::ast::TypingContext,
+    ) -> Option<crate::ast::Expr> {
+        unreachable!("DialectThatCannotParse assigns no dialect types")
     }
 }
 

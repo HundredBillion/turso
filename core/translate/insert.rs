@@ -9,7 +9,9 @@ use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
-use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
+use crate::translate::emitter::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
@@ -73,6 +75,7 @@ use crate::{
     Connection, LimboError, Result, VirtualTable,
 };
 use gencol::compute_generated_columns;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use turso_macros::turso_assert;
 
@@ -293,7 +296,7 @@ pub fn translate_insert(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
-    let lowercase_name = table.legacy_name();
+    let lowercase_name = table.legacy_name_ref();
     roles::check_write_privileges(
         resolver,
         connection,
@@ -312,8 +315,7 @@ pub fn translate_insert(
 
     let fk_enabled = connection.foreign_keys_enabled();
     if let Some(virtual_table) = &table.virtual_table() {
-        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-        program.begin_write_on_database(database_id, schema_cookie)?;
+        program.begin_write_on_database(database_id, resolver)?;
         translate_virtual_table_insert(
             program,
             resolver,
@@ -366,8 +368,7 @@ pub fn translate_insert(
         Some(&lowercase_name),
     )?;
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let updates_on_conflict = upsert_actions
         .iter()
@@ -633,7 +634,7 @@ pub fn translate_insert(
     //   5. MakeRecord, Insert, AFTER triggers
     let has_before_triggers = !relevant_before_triggers.is_empty();
     let value_sources = match ctx.table.is_strict {
-        true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
+        true => insert_value_sources(&insertion, &ctx.value_sources, resolver)?,
         false => Vec::new(),
     };
     if has_before_triggers {
@@ -652,8 +653,22 @@ pub fn translate_insert(
             StatementValues::of_insert(program),
             &value_sources,
         )?;
+        emit_stored_values(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+        )?;
         let new_registers =
             emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
+        emit_generated_column_type_check(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+        )?;
         // Determine the conflict resolution to propagate to triggers:
         // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
         // 2. If the INSERT uses an explicit ON CONFLICT clause, propagate it to
@@ -774,7 +789,7 @@ pub fn translate_insert(
     let maybe_type_check_table = ctx
         .table
         .is_strict
-        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema()));
+        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema(), None));
     let has_custom_type = |column: &Column| {
         resolver
             .schema()
@@ -1226,6 +1241,9 @@ fn emit_row_for_before_triggers(
         })
         .collect();
     if insertion.has_generated_columns() {
+        // emit_stored_values made the given values stored values, so the
+        // generated columns are computed in the stored form too, as in UPDATE
+        // and ON CONFLICT DO UPDATE.
         let dml_ctx = DmlColumnContext::from_column_reg_mapping(
             insertion
                 .col_mappings
@@ -1233,7 +1251,7 @@ fn emit_row_for_before_triggers(
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
             None,
-            DmlRowForm::UserFacing,
+            DmlRowForm::Stored,
         );
         compute_generated_columns(
             program,
@@ -1933,7 +1951,7 @@ fn emit_notnulls(
         // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
         // or if the column has no default value, then the ABORT algorithm is used
         if on_replace {
-            if let Some(default_expr) = column_mapping.column.default.as_ref() {
+            if let Some(default_expr) = column_mapping.column.bound_default() {
                 let skip_label = program.allocate_label();
 
                 program.emit_insn(Insn::NotNull {
@@ -2091,12 +2109,15 @@ fn check_upsert_privileges(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let target = &table_references.joined_tables()[0];
-    let name = target.table.legacy_name();
-    let object = || Object::Table(name.clone());
     let updates = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
+    if !updates && !reads_columns {
+        return Ok(());
+    }
+    let target = &table_references.joined_tables()[0];
+    let name = target.table.legacy_name_ref();
+    let object = || Object::Table(name.to_string());
     if updates {
         roles::check_privilege(
             resolver,
@@ -2104,7 +2125,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Update,
-            object(),
+            object,
         )?;
     }
     if reads_columns {
@@ -2114,7 +2135,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Select,
-            object(),
+            object,
         )?;
     }
     Ok(())
@@ -2216,7 +2237,7 @@ fn resolve_defaults_in_row(
             continue;
         }
         *expr = match insert_target_column(table, columns, i) {
-            Some(col) => column_default_expr(col, is_strict, resolver),
+            Some(col) => written_default_expr(col, is_strict, resolver),
             None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
@@ -2236,25 +2257,58 @@ fn insert_target_column<'a>(
             .nth(position);
     }
     columns.get(position).and_then(|name| {
-        let name = crate::util::normalize_ident(table.ident_rules(), name.as_str());
+        let name = table.ident_rules().key(name.as_str());
         table.get_column_by_name(&name).map(|(_, col)| col)
     })
 }
 
-/// The value a column takes when a statement writes DEFAULT to it.
+/// The value a column takes when a statement writes DEFAULT to it, for a
+/// statement that has bound its expressions already. The expression is the
+/// bound DEFAULT of the schema, so it is not bound again.
 pub(crate) fn column_default_expr(
     column: &Column,
     is_strict: bool,
     resolver: &Resolver,
-) -> Box<Expr> {
-    column.default.clone().unwrap_or_else(|| {
-        if let Ok(Some(resolved)) = resolver.schema().resolve_type(&column.ty_str, is_strict) {
-            if let Some(default_expr) = resolved.default_expr() {
-                return Box::new(default_expr.clone());
-            }
-        }
-        Box::new(ast::Expr::Literal(ast::Literal::Null))
-    })
+) -> Result<Box<Expr>> {
+    Ok(Box::new(
+        bound_column_default(column, is_strict, resolver)?
+            .map_or(Expr::Literal(ast::Literal::Null), Cow::into_owned),
+    ))
+}
+
+/// The value that a column takes when a statement writes DEFAULT to it, for a
+/// statement that binds its expressions later: the DEFAULT as written, which
+/// the statement binds as it binds the rest of its row.
+fn written_default_expr(column: &Column, is_strict: bool, resolver: &Resolver) -> Box<Expr> {
+    let default = column.default.as_deref().cloned().or_else(|| {
+        let resolved = resolver
+            .schema()
+            .resolve_type(&column.ty_str, is_strict)
+            .ok()??;
+        resolved.default_expr().cloned()
+    });
+    Box::new(default.unwrap_or(Expr::Literal(ast::Literal::Null)))
+}
+
+/// The bound DEFAULT that a statement stores in `column`: the one of the
+/// column, else the one of its type or domain. None when it has neither.
+fn bound_column_default<'a>(
+    column: &'a Column,
+    is_strict: bool,
+    resolver: &Resolver,
+) -> Result<Option<Cow<'a, Expr>>> {
+    if let Some(default) = column.bound_default() {
+        return Ok(Some(Cow::Borrowed(default)));
+    }
+    let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
+        return Ok(None);
+    };
+    let Some(default) = resolved.default_expr() else {
+        return Ok(None);
+    };
+    let mut default = default.clone();
+    crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+    Ok(Some(Cow::Owned(default)))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2284,19 +2338,8 @@ fn bind_insert(
                 .columns()
                 .iter()
                 .filter(|c| !c.hidden() && !c.is_generated())
-                .map(|c| {
-                    c.default.clone().unwrap_or_else(|| {
-                        if let Ok(Some(resolved)) =
-                            resolver.schema().resolve_type(&c.ty_str, is_strict)
-                        {
-                            if let Some(default_expr) = resolved.default_expr() {
-                                return Box::new(default_expr.clone());
-                            }
-                        }
-                        Box::new(ast::Expr::Literal(ast::Literal::Null))
-                    })
-                })
-                .collect();
+                .map(|c| column_default_expr(c, is_strict, resolver))
+                .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
             // Resolve Expr::Default in all VALUES rows before any compilation.
@@ -2517,17 +2560,9 @@ fn init_source_emission<'a>(
                 .collect();
             let num_values = storable_columns.len();
             let is_strict = table.is_strict();
-            values.extend(storable_columns.iter().map(|c| {
-                c.default.clone().unwrap_or_else(|| {
-                    if let Ok(Some(resolved)) = resolver.schema().resolve_type(&c.ty_str, is_strict)
-                    {
-                        if let Some(default_expr) = resolved.default_expr() {
-                            return Box::new(default_expr.clone());
-                        }
-                    }
-                    Box::new(ast::Expr::Literal(ast::Literal::Null))
-                })
-            }));
+            for column in &storable_columns {
+                values.push(column_default_expr(column, is_strict, resolver)?);
+            }
             (
                 num_values,
                 program.alloc_cursor_id_keyed(
@@ -2798,7 +2833,7 @@ fn build_insertion<'a>(
         // Case 2: Columns specified - map named columns to their values
         // Map each named column to its value index
         for (value_index, column_name) in columns.iter().enumerate() {
-            let column_name = normalize_ident(program.ident_rules(), column_name.as_str());
+            let column_name = program.ident_rules().key(column_name.as_str());
             if let Some((idx_in_table, col_in_table)) = table.get_column_by_name(&column_name) {
                 // Generated columns cannot be written to directly
                 col_in_table.ensure_not_generated("INSERT into", &column_name)?;
@@ -2880,7 +2915,10 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             .position(|c| c.is_rowid_alias())
     } else {
         columns.iter().rposition(|name| {
-            let name = normalize_ident(table.ident_rules(), name.as_str());
+            // The key borrows the name when the name is already a key, which
+            // is the usual case. INSERT translation calls this function more
+            // than once for each named column.
+            let name = table.ident_rules().key(name.as_str());
             match table.get_column_by_name(&name) {
                 Some((_, column)) => column.is_rowid_alias(),
                 None => ROWID_STRS
@@ -3083,18 +3121,9 @@ fn translate_column(
     default_load: DefaultLoad,
 ) -> Result<()> {
     if let Some(value_index) = value_index {
-        // Save/restore target_union_type so union_value() resolves tags
-        // against this column's union type. See ProgramBuilder::target_union_type.
-        let union_td = resolver
-            .schema()
-            .get_type_def_unchecked(&column.ty_str)
-            .filter(|td| td.is_union())
-            .cloned();
-        let prev = program.target_union_type.take();
-        program.target_union_type = union_td;
-        let result = translate_value_fn(program, value_index, column_register);
-        program.target_union_type = prev;
-        result?;
+        program.with_target_union_type(resolver.schema(), &column.ty_str, |program| {
+            translate_value_fn(program, value_index, column_register)
+        })?;
     } else if column.is_generated() {
     } else if column.hidden() {
         program.emit_insn(Insn::Null {
@@ -3128,10 +3157,8 @@ fn translate_column_default(
         .resolve_type(&column.ty_str, is_strict)
         .ok()
         .flatten();
-    let default_expr = column
-        .default
-        .as_deref()
-        .or_else(|| resolved.as_ref().and_then(|r| r.default_expr()));
+    let default_expr = bound_column_default(column, is_strict, resolver)?;
+    let default_expr = default_expr.as_deref();
     let Some(default_expr) = default_expr else {
         program.emit_insn(Insn::Null {
             dest: column_register,
@@ -3139,7 +3166,6 @@ fn translate_column_default(
         });
         return Ok(());
     };
-    // FIXME(registered-types): A DEFAULT is translated without the binding pass, so a string literal next to a bytea in it is not read as bytea. The dialect refuses a bare string literal compared with such a value (`check_string_literal_comparison`). A typed expression tree that every context analyzes once replaces this.
     let has_custom_encode = resolved.as_ref().is_some_and(|r| r.has_encode_or_coerce());
     if has_custom_encode {
         translate_expr_no_constant_opt(
@@ -4758,22 +4784,22 @@ fn insert_value_sources(
     insertion: &Insertion,
     value_sources: &[crate::dialect::CastSource],
     resolver: &Resolver,
-) -> Vec<crate::dialect::CastSource> {
+) -> Result<Vec<crate::dialect::CastSource>> {
     insertion
         .col_mappings
         .iter()
         .map(|mapping| match mapping.value_index {
-            Some(index) => value_sources
+            Some(index) => Ok(value_sources
                 .get(index)
                 .cloned()
-                .unwrap_or(crate::dialect::CastSource::Unnamed),
+                .unwrap_or(crate::dialect::CastSource::Unnamed)),
             None => {
-                let default = column_default_expr(mapping.column, true, resolver);
-                crate::translate::expr::expr_type::cast_source_of(
+                let default = column_default_expr(mapping.column, true, resolver)?;
+                Ok(crate::translate::expr::expr_type::cast_source_of(
                     &default,
                     &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
                     resolver.schema(),
-                )
+                ))
             }
         })
         .collect()

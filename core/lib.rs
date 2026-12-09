@@ -153,10 +153,10 @@ pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
     CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
     CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    Dependent, DependentObject, Dialect, DialectChecks, DropColumn, DropIndex, DropSchema,
-    DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange, NewOwner,
-    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
-    SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
+    Dependent, DependentObject, Dialect, DialectChecks, DialectTyping, DropColumn, DropIndex,
+    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
+    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
@@ -208,7 +208,7 @@ pub use storage::{
     },
 };
 pub use translate::collate::CollationSeq;
-pub use translate::expr::{walk_expr_mut, WalkControl};
+pub use translate::expr::{walk_expr, walk_expr_mut, WalkControl};
 pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
 pub use turso_ext::ContextDestructor;
 pub use turso_macros::{
@@ -220,7 +220,7 @@ pub use turso_macros::{
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
-pub use util::{database_path_from_uri, IOExt};
+pub use util::{database_path_from_uri, rewrite_select_expressions, IOExt};
 pub use vdbe::array::{
     array_contains_all, array_text, array_values_from_any, parse_text_array_of_texts,
     text_array_literal,

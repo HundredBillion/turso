@@ -21,6 +21,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 mod checks;
+mod typing;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
@@ -36,6 +37,7 @@ pub use catalog::{
     TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
+pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -47,7 +49,7 @@ use crate::{
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
 };
-use std::{cell::Cell, ops::Range, sync::Arc};
+use std::{cell::Cell, sync::Arc};
 
 /// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
 /// stores in `sqlite_schema`.
@@ -182,11 +184,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// as `b INTEGER DEFAULT 0`. The text is SQLite syntax in every dialect.
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition>;
 
-    /// The byte ranges of the parameter markers in a statement that
-    /// [`Dialect::parse`] accepted, in the order they appear. Markers inside
-    /// string literals, quoted identifiers and comments are not parameters.
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>>;
-
     /// The dialect for the statements that core and the frontend run for
     /// themselves. Those statements are SQLite syntax and expect SQLite
     /// rules in every database.
@@ -307,6 +304,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// or compute the call several times where one value is expected.
     fn is_stable_function(&self, func: &Func) -> bool;
 
+    /// Whether `word` is a keyword of the dialect that stands for a value
+    /// in an expression. The value is fixed while a statement runs and can
+    /// be different in the next statement. The engine gets the value when
+    /// the statement runs: it calls [Dialect::exec_scalar_function] with
+    /// the word as the name and no arguments. A keyword literal with a
+    /// word that the dialect does not know is an error in an expression.
+    fn is_value_keyword(&self, word: &str) -> bool;
+
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///
@@ -419,9 +424,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
-    /// Whether a sequence named without a schema in an expression stored in
-    /// the schema is bound to the schema it is found in when the expression
-    /// is created.
+    /// Whether an expression stored in the schema is bound when it is
+    /// created. A sequence named without a schema is bound to the schema it
+    /// is found in, and a call in a column DEFAULT is chosen and checked.
+    ///
+    /// SQLite stores such an expression as written and resolves it when a
+    /// statement uses it, so a database can hold a DEFAULT that names no
+    /// function and must still open.
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -483,6 +492,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// The decisions of the dialect to accept or refuse a statement. A
     /// dialect that implements [DialectChecks] itself returns `self`.
     fn checks(&self) -> &dyn DialectChecks;
+
+    /// How the dialect types expressions. A dialect that implements
+    /// [DialectTyping] itself returns `self`.
+    fn typing(&self) -> &dyn DialectTyping;
 
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
@@ -1190,7 +1203,9 @@ pub enum CastContext {
 pub enum CastSource {
     /// A string literal or a parameter. Its type comes from where it is used.
     Untyped,
-    Typed(TypeRef),
+    /// A value of a known type, and the type the dialect assigns to it when
+    /// the dialect typed the expression of the value.
+    Typed(TypeRef, Option<ast::DialectType>),
     /// A value that nothing declares a type for, such as NULL.
     Unnamed,
 }

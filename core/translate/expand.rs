@@ -143,10 +143,12 @@ pub fn parse_from(
     let joins_owned = from_owned.joins;
     // Each item of the FROM clause adds one or more joined tables. Reserve
     // them all at the start, because each growth of the list moves all the
-    // joined tables that it holds.
+    // joined tables that it holds. The prepared program keeps the list, and
+    // a joined table is large, so reserve the exact number: `reserve` makes
+    // room for at least four joined tables, also for one table.
     table_references
         .joined_tables_mut()
-        .reserve(1 + joins_owned.len());
+        .reserve_exact(1 + joins_owned.len());
     let from_item_start = table_references.joined_tables().len();
     let has_right_or_full_join = any_right_or_full_join(&joins_owned);
     parse_from_clause_table(
@@ -1370,6 +1372,8 @@ fn add_join_group_table(
     let identifier = normalize_ident(resolver.schema().ident_rules(), alias.name().as_str());
     let (columns, column_types, join_columns) =
         parenthesized_join_output_columns(&mut subplan, resolver)?;
+    let dialect_column_types =
+        crate::translate::plan::query_dialect_column_types(&subplan, resolver)?;
     let mut joined_table = JoinedTable::new_from_clause_subquery(
         identifier.clone(),
         None,
@@ -1379,6 +1383,7 @@ fn add_join_group_table(
             plan: Box::new(subplan),
             columns,
             column_types,
+            dialect_column_types,
             // The source columns of the join keep the names.
             renamed_columns: crate::alloc::vec![],
             parenthesized_join_columns: Some(join_columns),
@@ -1830,7 +1835,7 @@ fn add_schema_table(
             namespace,
             &table.name.key(),
             ast::Privilege::Select,
-            Object::Table(table.name.key()),
+            || Object::Table(table.name.key()),
         )?;
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
@@ -1948,7 +1953,7 @@ fn parse_view_table(
         namespace,
         &view.name,
         ast::Privilege::Select,
-        Object::View(view.name.clone()),
+        || Object::View(view.name.clone()),
     )?;
     // Views are essentially query aliases, so just Expand the view as a subquery.
 
@@ -2064,7 +2069,7 @@ fn add_materialized_view_table(
         namespace,
         view_guard.name(),
         ast::Privilege::Select,
-        Object::View(view_guard.name().to_string()),
+        || Object::View(view_guard.name().to_string()),
     )?;
 
     // This is a materialized view with storage - treat it as a regular BTree table

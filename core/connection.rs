@@ -20,6 +20,8 @@ use crate::types::IOResult;
 use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
+use crate::vdbe::builder::ProgramBuilder;
+use crate::vdbe::insn::Insn;
 use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
@@ -411,9 +413,46 @@ impl TriggerStack {
     }
 }
 
+/// A boolean setting of the connection that the compiler reads into prepared
+/// statements. Only `Connection::store_setting` changes it. After a change
+/// through the Rust API (`Connection::set_compiled_flag`), each prepared
+/// statement prepares again before it runs. A flag PRAGMA
+/// (`Connection::set_pragma_flag`) leaves that to its `Expire` instruction, as
+/// in SQLite.
+pub(crate) struct CompiledFlag(AtomicBool);
+
+impl CompiledFlag {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// The name of each `CompiledFlag` of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompiledSetting {
+    ForeignKeys,
+    DeferForeignKeys,
+    IgnoreCheckConstraints,
+    AutomaticIndex,
+    QueryOnly,
+    TxReadOnly,
+    RequireWhere,
+    CountChanges,
+    DqsDml,
+    FullColumnNames,
+    ShortColumnNames,
+    TriggersEnabled,
+    WritesStoredValues,
+}
+
 /// Database connection handle.
 ///
-/// If you add a setting that affects SQL compilation or execution, call
+/// If you add a setting that affects SQL compilation or execution, make it a
+/// `CompiledFlag` when it is a boolean. Otherwise call
 /// `bump_prepare_context_generation()` in its setter so cached prepared
 /// statements know they need to be reprepared.
 pub struct Connection {
@@ -486,29 +525,29 @@ pub struct Connection {
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
-    pub(super) query_only: AtomicBool,
+    pub(super) query_only: CompiledFlag,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
     /// Unlike query_only, this is per-transaction: it resets automatically
     /// when the transaction ends, so it is safe to use for BEGIN READ ONLY.
-    pub(super) tx_read_only: AtomicBool,
+    pub(super) tx_read_only: CompiledFlag,
     pub(super) vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
-    pub(super) dml_require_where: AtomicBool,
+    pub(super) dml_require_where: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
-    pub(super) count_changes: AtomicBool,
+    pub(super) count_changes: CompiledFlag,
     /// PRAGMA fts_merge_threshold: number of visible FTS index segments a
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
     pub(super) fts_merge_threshold: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
-    pub(super) dqs_dml: AtomicBool,
+    pub(super) dqs_dml: CompiledFlag,
     /// Deprecated pragma: when ON, column names include table prefix (TABLE.COLUMN)
-    pub(super) full_column_names: AtomicBool,
+    pub(super) full_column_names: CompiledFlag,
     /// Deprecated pragma: when ON (default), column refs use just the column name
-    pub(super) short_column_names: AtomicBool,
+    pub(super) short_column_names: CompiledFlag,
     /// Simulator-only planner control used by the differential fuzzer.
     #[cfg(feature = "simulator")]
     pub(super) subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
@@ -577,12 +616,12 @@ pub struct Connection {
     /// Whether this is an internal connection used for MVCC bootstrap
     pub(super) is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
-    pub(super) fk_pragma: AtomicBool,
+    pub(super) fk_pragma: CompiledFlag,
     /// The namespace whose objects this connection is dropping one statement
     /// at a time.
     pub(super) namespace_being_dropped: RwLock<Option<NamespaceId>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
-    pub(super) defer_fk_pragma: AtomicBool,
+    pub(super) defer_fk_pragma: CompiledFlag,
     pub(crate) fk_deferred_violations: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
@@ -590,12 +629,12 @@ pub struct Connection {
     /// client must not be able to turn off triggers a database relies on
     /// for its own rules. Only a Rust API caller (the sync engine's row
     /// replay) can set it.
-    pub(super) triggers_enabled: AtomicBool,
+    pub(super) triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
     /// the values they are given to custom-type columns as stored values,
     /// without ENCODE. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
-    pub(super) writes_stored_values: AtomicBool,
+    pub(super) writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
@@ -628,8 +667,8 @@ pub struct Connection {
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
     pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
-    pub(super) check_constraints_pragma: AtomicBool,
-    pub(super) automatic_index_pragma: AtomicBool,
+    pub(super) check_constraints_pragma: CompiledFlag,
+    pub(super) automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
     pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
@@ -651,9 +690,8 @@ pub struct Connection {
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
-    /// IMPORTANT: this is a bit of a regression landmine because the generation
-    /// MUST be incremented whenever any setting that affects PrepareContext changes,
-    /// and this is not currently centralized; each setter bumps the generation individually.
+    /// A boolean setting is a `CompiledFlag`, whose only setter increments the
+    /// counter. The setter of a setting of another type must increment it.
     pub(crate) prepare_context_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence.
@@ -724,6 +762,18 @@ impl Drop for Connection {
             self.db
                 .n_connections
                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+        }
+        // No cursor or statement reaches the injectors of this connection after
+        // the drop, so they no longer count as installed. This runs last, so
+        // that the rollback above still reaches the injection points.
+        #[cfg(any(test, injected_yields))]
+        for installed in [
+            self.yield_injector.read().is_some(),
+            self.failure_injector.read().is_some(),
+        ] {
+            if installed {
+                crate::mvcc::yield_hooks::count_installed_injector(false);
+            }
         }
     }
 }
@@ -1706,12 +1756,11 @@ impl Connection {
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
-        self.fk_pragma.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::ForeignKeys, enable);
     }
 
     pub fn foreign_keys_enabled(&self) -> bool {
-        self.fk_pragma.load(Ordering::Acquire)
+        self.fk_pragma.get()
     }
 
     /// Names the namespace whose objects the statements prepared from now on
@@ -1731,55 +1780,41 @@ impl Connection {
     /// `SQLITE_DBCONFIG_ENABLE_TRIGGER` rule). Already-prepared statements are
     /// unaffected until they are reprepared.
     pub fn set_triggers_enabled(&self, enable: bool) {
-        self.triggers_enabled.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::TriggersEnabled, enable);
     }
 
     pub fn triggers_enabled(&self) -> bool {
-        self.triggers_enabled.load(Ordering::Acquire)
+        self.triggers_enabled.get()
     }
 
     pub(crate) fn set_writes_stored_values(&self, enable: bool) {
-        self.writes_stored_values.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::WritesStoredValues, enable);
     }
 
     pub(crate) fn writes_stored_values(&self) -> bool {
-        self.writes_stored_values.load(Ordering::Acquire)
+        self.writes_stored_values.get()
     }
 
     /// Like SQLite, turning the pragma off also drops every counted foreign
     /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
     pub fn set_defer_foreign_keys(&self, enable: bool) {
-        if self.defer_fk_pragma.swap(enable, Ordering::AcqRel) != enable {
-            self.bump_prepare_context_generation();
-        }
-        if !enable {
-            self.clear_deferred_foreign_key_violations();
-        }
+        self.set_compiled_flag(CompiledSetting::DeferForeignKeys, enable);
     }
 
     pub fn defer_foreign_keys(&self) -> bool {
-        self.defer_fk_pragma.load(Ordering::Acquire)
+        self.defer_fk_pragma.get()
     }
 
     pub fn set_check_constraints_ignored(&self, ignore: bool) {
-        self.check_constraints_pragma
-            .store(ignore, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
     }
 
     pub fn check_constraints_ignored(&self) -> bool {
-        self.check_constraints_pragma.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_automatic_index(&self, enable: bool) {
-        self.automatic_index_pragma.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.check_constraints_pragma.get()
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
-        self.automatic_index_pragma.load(Ordering::Acquire)
+        self.automatic_index_pragma.get()
     }
 
     pub(crate) fn clear_deferred_foreign_key_violations(&self) -> isize {
@@ -2660,7 +2695,7 @@ impl Connection {
     }
 
     pub fn is_query_only(&self) -> bool {
-        self.query_only.load(Ordering::SeqCst)
+        self.query_only.get()
     }
 
     pub fn get_database_canonical_path(&self) -> String {
@@ -2846,7 +2881,7 @@ impl Connection {
     }
 
     /// Clear the poison marker after BEGIN, COMMIT, or ROLLBACK.
-    pub(crate) fn clear_tx_poison(&self) {
+    fn clear_tx_poison(&self) {
         self.poisoned_tx.store(false, Ordering::SeqCst);
     }
 
@@ -3069,6 +3104,7 @@ impl Connection {
                     "yield injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
+                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3076,6 +3112,7 @@ impl Connection {
                     "yield injector should be installed before it is cleared"
                 );
                 *slot = None;
+                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3095,6 +3132,7 @@ impl Connection {
                     "failure injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
+                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3102,6 +3140,7 @@ impl Connection {
                     "failure injector should be installed before it is cleared"
                 );
                 *slot = None;
+                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3625,18 +3664,15 @@ impl Connection {
     }
 
     pub fn set_query_only(&self, value: bool) {
-        self.query_only.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::QueryOnly, value);
     }
 
     pub fn is_tx_read_only(&self) -> bool {
-        self.tx_read_only.load(Ordering::Relaxed)
+        self.tx_read_only.get()
     }
 
     pub fn set_tx_read_only(&self, value: bool) {
-        if self.tx_read_only.swap(value, Ordering::Relaxed) != value {
-            self.bump_prepare_context_generation();
-        }
+        self.set_compiled_flag(CompiledSetting::TxReadOnly, value);
     }
 
     pub fn set_vdbe_trace(&self, value: bool) {
@@ -3648,7 +3684,7 @@ impl Connection {
     }
 
     pub fn get_dml_require_where(&self) -> bool {
-        self.dml_require_where.load(Ordering::SeqCst)
+        self.dml_require_where.get()
     }
 
     pub fn get_fts_merge_threshold(&self) -> i64 {
@@ -3660,42 +3696,94 @@ impl Connection {
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
-        self.dml_require_where.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(CompiledSetting::RequireWhere, value);
     }
 
     pub fn get_count_changes(&self) -> bool {
-        self.count_changes.load(Ordering::SeqCst)
+        self.count_changes.get()
     }
 
     pub fn set_count_changes(&self, value: bool) {
-        self.count_changes.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(CompiledSetting::CountChanges, value);
     }
 
     pub fn get_dqs_dml(&self) -> bool {
-        self.dqs_dml.load(Ordering::SeqCst)
+        self.dqs_dml.get()
     }
 
     pub fn set_dqs_dml(&self, value: bool) {
-        self.dqs_dml.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::DqsDml, value);
     }
 
     pub fn get_full_column_names(&self) -> bool {
-        self.full_column_names.load(Ordering::SeqCst)
+        self.full_column_names.get()
     }
 
     pub fn set_full_column_names(&self, value: bool) {
-        self.full_column_names.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
     }
 
     pub fn get_short_column_names(&self) -> bool {
-        self.short_column_names.load(Ordering::SeqCst)
+        self.short_column_names.get()
     }
 
     pub fn set_short_column_names(&self, value: bool) {
-        self.short_column_names.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::ShortColumnNames, value);
+    }
+
+    /// Set a setting that the compiler reads, through the Rust API. A change
+    /// increments the prepare generation, so that a statement prepared with
+    /// the old value is prepared again before it runs.
+    fn set_compiled_flag(&self, setting: CompiledSetting, value: bool) {
+        if self.store_setting(setting, value) {
+            self.bump_prepare_context_generation();
+        }
+    }
+
+    /// Set a flag while the PRAGMA that changes it is prepared, and add the
+    /// `Expire` instruction to the program of the PRAGMA. As in SQLite,
+    /// statements prepared from now on see the new value, but a statement
+    /// that is already prepared keeps its program until the PRAGMA runs
+    /// `Expire`. Thus a PRAGMA that is prepared and not run does not change
+    /// the statements that were prepared before it.
+    pub(crate) fn set_pragma_flag(
+        &self,
+        program: &mut ProgramBuilder,
+        setting: CompiledSetting,
+        value: bool,
+    ) {
+        self.store_setting(setting, value);
+        program.emit_insn(Insn::Expire);
+    }
+
+    /// Store a compiled flag and do the side effects of its new value.
+    /// Returns whether the value changed.
+    fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
+        let changed = self.compiled_flag(setting).0.swap(value, Ordering::AcqRel) != value;
+        if setting == CompiledSetting::DeferForeignKeys && !value {
+            // Like SQLite, turning the pragma off also drops every counted
+            // foreign key violation.
+            self.clear_deferred_foreign_key_violations();
+        }
+        changed
+    }
+
+    fn compiled_flag(&self, setting: CompiledSetting) -> &CompiledFlag {
+        match setting {
+            CompiledSetting::ForeignKeys => &self.fk_pragma,
+            CompiledSetting::DeferForeignKeys => &self.defer_fk_pragma,
+            CompiledSetting::IgnoreCheckConstraints => &self.check_constraints_pragma,
+            CompiledSetting::AutomaticIndex => &self.automatic_index_pragma,
+            CompiledSetting::QueryOnly => &self.query_only,
+            CompiledSetting::TxReadOnly => &self.tx_read_only,
+            CompiledSetting::RequireWhere => &self.dml_require_where,
+            CompiledSetting::CountChanges => &self.count_changes,
+            CompiledSetting::DqsDml => &self.dqs_dml,
+            CompiledSetting::FullColumnNames => &self.full_column_names,
+            CompiledSetting::ShortColumnNames => &self.short_column_names,
+            CompiledSetting::TriggersEnabled => &self.triggers_enabled,
+            CompiledSetting::WritesStoredValues => &self.writes_stored_values,
+        }
     }
 
     pub fn get_sync_mode(&self) -> SyncMode {
@@ -4508,11 +4596,21 @@ impl Connection {
     pub fn unregister_external_function(&self, name: &str, argc: i32) {
         let name = crate::util::fold_ascii_case(name);
         let mut syms = self.syms.write();
-        if let Some(bucket) = syms.functions.get_mut(&name) {
-            if let Some(entry) = bucket.iter_mut().find(|entry| entry.arg_counts == [argc]) {
-                entry.function = None;
-                self.bump_prepare_context_generation();
-            }
+        let has_entry = syms
+            .functions
+            .get(&name)
+            .is_some_and(|bucket| bucket.iter().any(|entry| entry.arg_counts == [argc]));
+        if !has_entry {
+            return;
+        }
+        // Copy the map only when there is an entry to delete, because the
+        // map can be shared with the built-in symbols of the database.
+        if let Some(entry) = Arc::make_mut(&mut syms.functions)
+            .get_mut(&name)
+            .and_then(|bucket| bucket.iter_mut().find(|entry| entry.arg_counts == [argc]))
+        {
+            entry.function = None;
+            self.bump_prepare_context_generation();
         }
     }
 
@@ -4535,7 +4633,7 @@ impl Connection {
         context_destructor: Option<crate::ContextDestructor>,
     ) -> Option<Arc<function::ExternalCollation>> {
         let normalized_name = crate::util::fold_ascii_case(&name);
-        let previous = self.syms.write().collations.insert(
+        let previous = Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
                 normalized_name,
@@ -4557,10 +4655,7 @@ impl Connection {
         &self,
         name: &str,
     ) -> Option<Arc<function::ExternalCollation>> {
-        let previous = self
-            .syms
-            .write()
-            .collations
+        let previous = Arc::make_mut(&mut self.syms.write().collations)
             .remove(&crate::util::fold_ascii_case(name));
         if previous.is_some() {
             self.bump_prepare_context_generation();
@@ -4981,7 +5076,7 @@ impl Connection {
         Some(info)
     }
 
-    pub(crate) fn clear_named_savepoints(&self) {
+    fn clear_named_savepoints(&self) {
         self.named_savepoints.write().clear();
     }
 
@@ -4998,7 +5093,7 @@ impl Connection {
     /// attached pagers. The non-main pagers accumulate savepoints from the
     /// mirror path, and the main pager's commit or rollback does not clear
     /// them.
-    pub(crate) fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
+    fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
         main_pager.clear_savepoints()?;
         self.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
             for (_, attached_pager) in pagers {
@@ -5185,10 +5280,43 @@ impl Connection {
             self.set_defer_foreign_keys(false);
         }
 
-        self.clear_tx_poison();
-        self.set_cdc_transaction_id(-1);
-        self.clear_named_savepoints();
+        self.finish_transaction(pager, true)
+            .expect("clear_savepoints uses memory IO, which completes immediately");
+    }
+
+    /// Clear the state of the transaction that a COMMIT or a ROLLBACK ended:
+    /// the savepoints of the pagers and of the connection, the deferred
+    /// foreign key violations, the CDC transaction id and the rollback-only
+    /// marker. Then give the outcome of the transaction to the index methods.
+    ///
+    /// The end of a transaction can wait for IO and resume in a second run of
+    /// the instruction that ends it. Both runs call this method, so that both
+    /// clear the same state.
+    #[turso_macros::spec(ensures: |out| out.is_err()
+        || (self.named_savepoints.read().is_empty()
+            && self.get_deferred_foreign_key_violations() == 0
+            && self.get_cdc_transaction_id() == -1
+            && !self.tx_is_poisoned()))]
+    pub(crate) fn finish_transaction(&self, pager: &Pager, rolled_back: bool) -> Result<()> {
+        // A pager that did not write in the transaction keeps its savepoints
+        // after the commit. A stale savepoint makes the next SAVEPOINT that
+        // starts a transaction a nested one, and a later ROLLBACK TO can
+        // match it and undo pages of another transaction (see the fuzz test
+        // `named_savepoint_differential_fuzz`). In MVCC mode the savepoints
+        // are in the MvStore and end with its transaction.
+        if self.mv_store().is_none() {
+            self.clear_pager_savepoints(pager)?;
+        }
         self.clear_deferred_foreign_key_violations();
+        self.set_cdc_transaction_id(-1);
+        if rolled_back {
+            self.index_methods_on_transaction_rolled_back();
+        } else {
+            self.index_methods_on_transaction_committed();
+        }
+        self.clear_tx_poison();
+        self.clear_named_savepoints();
+        Ok(())
     }
 
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
@@ -5311,24 +5439,33 @@ pub struct FunctionRegistration {
     arg_counts: Vec<i32>,
 }
 
-#[derive(Default)]
+/// The functions, collations and modules of a connection or of a database.
+///
+/// Each map is in an [Arc], so that a connection shares the maps of the
+/// built-in symbols of its database. A change to a map copies it first, with
+/// [Arc::make_mut], so that the change is visible only to its owner.
+#[derive(Default, Clone)]
 pub struct SymbolTable {
-    pub functions: HashMap<String, Vec<FunctionRegistration>>,
+    pub functions: Arc<HashMap<String, Vec<FunctionRegistration>>>,
+    /// The functions that typed calls run, by the id the dialect registered
+    /// them with. A call by name does not find them.
+    pub functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
-    pub collations: HashMap<String, Arc<function::ExternalCollation>>,
-    pub vtabs: HashMap<String, Arc<VirtualTable>>,
-    pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
-    pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
+    pub collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
+    pub vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
+    pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
-    pub table_overlays: HashMap<String, Arc<VirtualTable>>,
+    pub table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SymbolTable")
             .field("functions", &self.functions)
+            .field("functions_by_id", &self.functions_by_id)
             .field("collations", &self.collations)
             .finish()
     }
@@ -5358,14 +5495,7 @@ pub fn resolve_ext_path(extpath: &str) -> Result<std::path::PathBuf> {
 
 impl SymbolTable {
     pub fn new() -> Self {
-        Self {
-            functions: HashMap::default(),
-            collations: HashMap::default(),
-            vtabs: HashMap::default(),
-            vtab_modules: HashMap::default(),
-            index_methods: HashMap::default(),
-            table_overlays: HashMap::default(),
-        }
+        Self::default()
     }
     pub fn resolve_function(
         &self,
@@ -5383,6 +5513,18 @@ impl SymbolTable {
             })
             .min_by_key(|entry| (entry.arg_counts.contains(&-1), entry.arg_counts.len()))
             .and_then(|entry| entry.function.clone())
+    }
+
+    /// The function registered under `id` that takes `arg_count` arguments.
+    pub fn resolve_function_id(
+        &self,
+        id: ast::FunctionId,
+        arg_count: usize,
+    ) -> Option<Arc<function::ExternalFunc>> {
+        self.functions_by_id
+            .get(&id)
+            .filter(|func| func.func.matches_arg_count(arg_count))
+            .cloned()
     }
 
     /// The function with the name `name`, whatever number of arguments it
@@ -5414,7 +5556,7 @@ impl SymbolTable {
     }
 
     fn insert_function_registration(&mut self, name: String, registration: FunctionRegistration) {
-        let bucket = self.functions.entry(name).or_default();
+        let bucket = Arc::make_mut(&mut self.functions).entry(name).or_default();
         bucket.retain(|old| old.arg_counts != registration.arg_counts);
         bucket.push(registration);
     }
@@ -5426,26 +5568,40 @@ impl SymbolTable {
     }
 
     pub fn extend(&mut self, other: &SymbolTable) {
-        for (name, functions) in &other.functions {
-            for function in functions {
-                self.insert_function_registration(name.clone(), function.clone());
+        if self.functions.is_empty() {
+            self.functions = Arc::clone(&other.functions);
+        } else {
+            for (name, functions) in other.functions.iter() {
+                for function in functions {
+                    self.insert_function_registration(name.clone(), function.clone());
+                }
             }
         }
-        for (name, collation) in &other.collations {
-            self.collations.insert(name.clone(), collation.clone());
-        }
-        for (name, vtab) in &other.vtabs {
-            self.vtabs.insert(name.clone(), vtab.clone());
-        }
-        for (name, module) in &other.vtab_modules {
-            self.vtab_modules.insert(name.clone(), module.clone());
-        }
-        for (name, module) in &other.index_methods {
-            self.index_methods.insert(name.clone(), module.clone());
-        }
-        for (name, overlay) in &other.table_overlays {
-            self.table_overlays.insert(name.clone(), overlay.clone());
-        }
+        extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
+        extend_symbol_map(&mut self.collations, &other.collations);
+        extend_symbol_map(&mut self.vtabs, &other.vtabs);
+        extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
+        extend_symbol_map(&mut self.index_methods, &other.index_methods);
+        extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
+    }
+}
+
+/// Adds the entries of `source` to `target`. An empty `target` shares the map
+/// of `source` instead of a copy of it.
+pub(crate) fn extend_symbol_map<K: Clone + Eq + std::hash::Hash, V: Clone>(
+    target: &mut Arc<HashMap<K, V>>,
+    source: &Arc<HashMap<K, V>>,
+) {
+    if source.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = Arc::clone(source);
+        return;
+    }
+    let target = Arc::make_mut(target);
+    for (key, value) in source.iter() {
+        target.insert(key.clone(), value.clone());
     }
 }
 

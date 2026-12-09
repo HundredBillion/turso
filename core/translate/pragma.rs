@@ -13,6 +13,7 @@ use super::foreign_key_check::translate_foreign_key_check;
 use super::integrity_check::{
     translate_integrity_check, translate_quick_check, MAX_INTEGRITY_CHECK_ERRORS,
 };
+use crate::connection::CompiledSetting;
 use crate::function::Func;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::pragma::pragma_for;
@@ -319,16 +320,14 @@ pub fn translate_pragma(
     match mode {
         TransactionMode::None => {}
         TransactionMode::Read => {
-            let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-            program.begin_read_on_database(database_id, schema_cookie)?;
+            program.begin_read_on_database(database_id, resolver)?;
             program.begin_read_operation()?;
         }
         TransactionMode::Write => {
             if query_only {
                 bail_parse_error!("Cannot execute write statement in query_only mode")
             }
-            let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-            program.begin_write_on_database(database_id, schema_cookie)?;
+            program.begin_write_on_database(database_id, resolver)?;
             program.begin_write_operation()?;
         }
         TransactionMode::Concurrent => {
@@ -461,12 +460,12 @@ fn update_pragma(
         }
         PragmaName::FullColumnNames => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_full_column_names(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::FullColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::ShortColumnNames => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_short_column_names(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::ShortColumnNames, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::LegacyFileFormat | PragmaName::EmptyResultCallbacks => {
@@ -747,33 +746,33 @@ fn update_pragma(
         PragmaName::ForeignKeys => {
             if connection.get_auto_commit() {
                 let enabled = parse_pragma_enabled(&value);
-                connection.set_foreign_keys_enabled(enabled);
+                connection.set_pragma_flag(program, CompiledSetting::ForeignKeys, enabled);
             }
             Ok(TransactionMode::None)
         }
         PragmaName::IAmADummy | PragmaName::RequireWhere => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_dml_require_where(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::RequireWhere, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::CountChanges => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_count_changes(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::CountChanges, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::DeferForeignKeys => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_defer_foreign_keys(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::DeferForeignKeys, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::IgnoreCheckConstraints => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_check_constraints_ignored(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::IgnoreCheckConstraints, enabled);
             Ok(TransactionMode::None)
         }
         PragmaName::AutomaticIndex => {
             let enabled = parse_pragma_enabled(&value);
-            connection.set_automatic_index(enabled);
+            connection.set_pragma_flag(program, CompiledSetting::AutomaticIndex, enabled);
             Ok(TransactionMode::None)
         }
         #[cfg(target_vendor = "apple")]
@@ -1730,7 +1729,7 @@ fn query_pragma(
                         )));
                     }
                 };
-                connection.set_query_only(is_query_only);
+                connection.set_pragma_flag(program, CompiledSetting::QueryOnly, is_query_only);
                 return Ok(TransactionMode::None);
             };
 

@@ -147,13 +147,11 @@ fn is_strict_constant_default(expr: &ast::Expr) -> bool {
 }
 
 /// Check if a default expression requires the table to be empty (non-deterministic defaults).
-/// CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP cannot be used to backfill existing rows.
+/// CURRENT_TIME, CURRENT_DATE, CURRENT_TIMESTAMP and a keyword of the dialect cannot be
+/// used to backfill existing rows.
 fn default_requires_empty_table(expr: &ast::Expr) -> bool {
     match expr {
-        ast::Expr::Literal(lit) => matches!(
-            lit,
-            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp
-        ),
+        ast::Expr::Literal(literal) => literal.varies_between_statements(),
         ast::Expr::Parenthesized(exprs) => {
             exprs.len() == 1 && default_requires_empty_table(&exprs[0])
         }
@@ -172,9 +170,9 @@ pub fn literal_default_value(literal: &ast::Literal) -> Result<Value> {
         ast::Literal::CurrentDate => Ok(Value::from_text("CURRENT_DATE")),
         ast::Literal::CurrentTime => Ok(Value::from_text("CURRENT_TIME")),
         ast::Literal::CurrentTimestamp => Ok(Value::from_text("CURRENT_TIMESTAMP")),
-        ast::Literal::Keyword(_) => Err(LimboError::ParseError(
-            "Cannot add a column with non-constant default".to_string(),
-        )),
+        // As for CURRENT_DATE, the text of the keyword stands for a value
+        // that is computed when a row is written.
+        ast::Literal::Keyword(word) => Ok(Value::from_text(word.clone())),
     }
 }
 
@@ -317,7 +315,7 @@ fn emit_add_column_custom_type_default_check(
     let custom_type = resolver
         .schema()
         .resolve_type(&column.ty_str, original_btree.is_strict)?;
-    if let (Some(default_expr), Some(_)) = (column.default.as_ref(), custom_type) {
+    if let (Some(default_expr), Some(_)) = (column.bound_default(), custom_type) {
         emit_if_table_has_rows(program, original_btree, database_id, |program| {
             let default_reg = program.alloc_register();
             crate::translate::expr::emit_encoded_default(
@@ -547,8 +545,7 @@ pub fn translate_alter_table(
     }
     let namespace = resolver.resolve_existing_table(&qualified_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
     let table_name = qualified_name.name.as_str();
     let mangled_table_name = resolver.mangle_name(
@@ -1026,6 +1023,7 @@ pub fn translate_alter_table(
             }
 
             check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
+            column.bind_default(resolver)?;
             crate::translate::schema::check_default_type(&column, resolver)?;
             let default_type_mismatch = btree.is_strict && strict_default_type_mismatch(&column)?;
             if btree.is_strict {
@@ -1044,6 +1042,7 @@ pub fn translate_alter_table(
                 {
                     if let Some(type_default) = resolved.default_expr() {
                         column.default = Some(Box::new(type_default.clone()));
+                        column.bind_default(resolver)?;
                     }
                 }
             }
@@ -1132,7 +1131,7 @@ pub fn translate_alter_table(
                     .ok()
                     .flatten()
                     .and_then(|r| r.default_expr().cloned());
-                let effective_default = column.default.as_deref().or(type_default.as_ref());
+                let effective_default = column.bound_default().or(type_default.as_ref());
 
                 // SQLite is very strict about what constitutes a "constant" default
                 // for ALTER TABLE ADD COLUMN: only literals, signed literals, and
@@ -1327,9 +1326,7 @@ pub fn translate_alter_table(
             }
 
             let temp_schema_version = if !temp_triggers_to_rewrite.is_empty() {
-                let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-                program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
-                Some(schema_cookie)
+                Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
             } else {
                 None
             };
@@ -1815,9 +1812,7 @@ pub fn translate_alter_table(
                     .iter()
                     .any(|view| view.namespace.database_id == crate::TEMP_DB_ID);
             let temp_schema_version = if has_temp_rewrites {
-                let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-                program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
-                Some(schema_cookie)
+                Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
             } else {
                 None
             };
@@ -2029,7 +2024,7 @@ fn translate_add_constraint(
                     },
                     parent.name.as_str(),
                     ast::Privilege::References,
-                    Object::Table(parent.name.as_str().to_string()),
+                    || Object::Table(parent.name.as_str().to_string()),
                 )?;
             }
             // The check uses a copy of the table with only the new foreign key,
@@ -2461,7 +2456,7 @@ fn emit_check_of_row(
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
 /// when a row stores it.
 fn dialect_converts_default(column: &Column, resolver: &Resolver) -> Result<bool> {
-    let Some(default) = column.default.as_deref() else {
+    let Some(default) = column.bound_default() else {
         return Ok(false);
     };
     let source = || {
@@ -2525,8 +2520,7 @@ fn translate_alter_owner(
         owner: &owner,
     };
 
-    let schema_cookie = resolver.with_schema(crate::MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(crate::MAIN_DB_ID, schema_cookie)?;
+    program.begin_write_on_database(crate::MAIN_DB_ID, resolver)?;
     let cmd_context = CmdContext::new(connection, resolver, namespace.database_id);
     resolver
         .catalog
@@ -3013,8 +3007,7 @@ fn emit_rewrite_table_rows(
                 }
                 None => {
                     let default = rewritten_table.columns()[column_index]
-                        .default
-                        .as_deref()
+                        .bound_default()
                         .expect("a rewritten column without a source value must have a default");
                     translate_expr_no_constant_opt(
                         program,
@@ -3136,7 +3129,11 @@ fn emit_strict_column_conversion(
         start_reg,
         count: layout.num_non_virtual_cols(),
         check_generated: false,
-        table_reference: BTreeTable::type_check_table_ref(&rewritten_table, resolver.schema()),
+        table_reference: BTreeTable::type_check_table_ref(
+            &rewritten_table,
+            resolver.schema(),
+            None,
+        ),
     });
     Ok(())
 }

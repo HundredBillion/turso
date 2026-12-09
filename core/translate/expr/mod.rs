@@ -43,10 +43,12 @@ mod arrays;
 mod binary;
 mod binding;
 pub(crate) use binding::{
-    bind_self_reference, bind_stored_self_reference, bound_to_table, QueryBindContext,
-    SelfReference,
+    bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
+    QueryBindContext, SelfReference,
 };
-pub(crate) use binding::{pure_call_place, validate_function_tail};
+pub(crate) use binding::{
+    column_dialect_type, expr_dialect_type, pure_call_place, typing_context, validate_function_tail,
+};
 mod columns;
 mod condition;
 mod custom_type_operators;
@@ -131,8 +133,8 @@ pub use translator::{
 };
 pub(crate) use utils::column_reference_name;
 pub use utils::{
-    as_binary_components, maybe_apply_affinity, sanitize_string, skip_parens_and_collate,
-    truth_test_rhs, unwrap_parens, unwrap_parens_owned,
+    as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
+    skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
 pub use vectors::expr_vector_size;
 pub(crate) use walk::expression_can_fail_on_input;
