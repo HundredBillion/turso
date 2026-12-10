@@ -3061,6 +3061,15 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
         Ok(s) => s.to_owned(),
         Err(_) => return SQLITE_MISUSE,
     };
+    // As in SQLite, a running statement can use the collation, so it cannot
+    // be replaced or deleted now. A refused registration keeps its owner.
+    if conn.has_active_root_statement() && conn.syms.read().resolve_collation(&name).is_some() {
+        return set_db_err_msg(
+            &mut inner,
+            SQLITE_BUSY,
+            "unable to delete/modify collation sequence due to active statements",
+        );
+    }
     let key = name.to_ascii_lowercase();
     // Keep the two registries consistent before allowing destructor reentry.
     let previous_inactive = inner.inactive_collations.remove(&key);
@@ -3189,13 +3198,17 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
         })
     });
     let previous;
-    let inner = handle.inner.lock().unwrap();
-    let Some(conn) = inner.connection() else {
+    let mut inner = handle.inner.lock().unwrap();
+    let Some(conn) = inner.connection().cloned() else {
         return SQLITE_MISUSE;
     };
     previous = conn.external_function_signature(name, n_args);
     if conn.has_active_root_statement() && previous.is_some() {
-        return SQLITE_BUSY;
+        return set_db_err_msg(
+            &mut inner,
+            SQLITE_BUSY,
+            "unable to delete/modify user-function due to active statements",
+        );
     }
     let rc = match bridge.take() {
         None => {

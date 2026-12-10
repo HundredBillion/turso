@@ -1147,6 +1147,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scalar_active_replacement_sets_busy_error_message() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, _) = scalar_register(db, c"scalar_busy", 1, 7);
+            assert_eq!(rc, SQLITE_OK);
+            let stmt = scalar_prepare(db, "SELECT scalar_busy(1) UNION ALL SELECT 2");
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            let (rc, _) = scalar_register(db, c"scalar_busy", 1, 8);
+            assert_eq!(rc, SQLITE_BUSY);
+            assert_eq!(sqlite3_errcode(db), SQLITE_BUSY);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_str()
+                    .unwrap(),
+                "unable to delete/modify user-function due to active statements"
+            );
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    /// As in SQLite, a collation cannot be replaced or deleted while a
+    /// statement runs. A new collation name can still be registered.
+    #[test]
+    fn collation_change_during_active_statement_is_busy() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut compares = 0_i32;
+            let mut destroyed = 0_i32;
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let register = |db, name: &std::ffi::CStr, compare, destroyed: *mut i32| {
+                sqlite3_create_collation_v2(
+                    db,
+                    name.as_ptr(),
+                    SQLITE_UTF8,
+                    destroyed.cast(),
+                    compare,
+                    Some(count_collation_destroy),
+                )
+            };
+            assert_eq!(
+                sqlite3_create_collation_v2(
+                    db,
+                    c"busy_coll".as_ptr(),
+                    SQLITE_UTF8,
+                    (&mut compares as *mut i32).cast(),
+                    Some(legacy_reverse),
+                    None
+                ),
+                SQLITE_OK
+            );
+            let stmt = scalar_prepare(db, "SELECT 'a' COLLATE busy_coll < 'b' UNION ALL SELECT 2");
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+
+            for compare in [Some(legacy_reverse as _), None] {
+                assert_eq!(
+                    register(db, c"busy_coll", compare, &mut destroyed),
+                    SQLITE_BUSY
+                );
+                assert_eq!(sqlite3_errcode(db), SQLITE_BUSY);
+                assert_eq!(
+                    std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                        .to_str()
+                        .unwrap(),
+                    "unable to delete/modify collation sequence due to active statements"
+                );
+            }
+            assert_eq!(destroyed, 0, "a refused registration keeps its owner");
+            assert_eq!(
+                register(db, c"other_coll", Some(legacy_reverse), &mut destroyed),
+                SQLITE_OK
+            );
+
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(
+                register(db, c"busy_coll", Some(legacy_reverse), &mut destroyed),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(destroyed, 2);
+        }
+    }
+
     unsafe extern "C" fn count_collation_destroy(context: *mut libc::c_void) {
         *(context as *mut i32) += 1;
     }
