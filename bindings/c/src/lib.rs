@@ -1151,7 +1151,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> ffi::c_int {
             set_db_err(&mut db_inner, err)
         }
     };
-    let current = stmt.stmt.metrics().search_count;
+    let current = stmt.stmt.search_count();
     let delta = current - stmt.prev_search_count;
     stmt.prev_search_count = current;
     let _ = sqlite3_search_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
