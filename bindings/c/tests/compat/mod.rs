@@ -982,6 +982,117 @@ mod tests {
         }
     }
 
+    /// SQLite refuses these registrations with SQLITE_MISUSE and runs xDestroy
+    /// once for each of them.
+    #[test]
+    fn invalid_function_registrations_are_misuse() {
+        unsafe extern "C" fn unused_final(_ctx: *mut libc::c_void) {}
+        type Step = unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void);
+        type Final = unsafe extern "C" fn(*mut libc::c_void);
+        type Opaque = unsafe extern "C" fn();
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let longest = std::ffi::CString::new("a".repeat(255)).unwrap();
+            let too_long = std::ffi::CString::new("b".repeat(256)).unwrap();
+            for (name, argc, expected) in [
+                // SQLite before 3.48 allows 127 arguments, and later versions 1000.
+                (c"args_127", 127, SQLITE_OK),
+                (c"args_1001", 1001, SQLITE_MISUSE),
+                (c"args_minus_2", -2, SQLITE_MISUSE),
+                (longest.as_c_str(), 0, SQLITE_OK),
+                (too_long.as_c_str(), 0, SQLITE_MISUSE),
+            ] {
+                let (rc, destroyed) = scalar_register(db, name, argc, 1);
+                assert_eq!(rc, expected, "{name:?} with {argc} arguments");
+                let destroyed_now = usize::from(expected != SQLITE_OK);
+                assert_eq!(
+                    destroyed.load(std::sync::atomic::Ordering::SeqCst),
+                    destroyed_now
+                );
+            }
+            let step = Some(std::mem::transmute::<Step, Opaque>(scalar_value));
+            let final_ = Some(std::mem::transmute::<Final, Opaque>(unused_final));
+            for (func, step, final_) in [
+                (Some(scalar_value as Step), step, final_),
+                (Some(scalar_value as Step), None, final_),
+                (None, step, None),
+                (None, None, final_),
+            ] {
+                let destroyed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let data = Box::into_raw(Box::new(ScalarData {
+                    db,
+                    value: 1,
+                    destroyed: destroyed.clone(),
+                }));
+                assert_eq!(
+                    sqlite3_create_function_v2(
+                        db,
+                        c"mixed_callbacks".as_ptr(),
+                        1,
+                        SQLITE_UTF8,
+                        data.cast(),
+                        func,
+                        step,
+                        final_,
+                        Some(scalar_destroy),
+                    ),
+                    SQLITE_MISUSE
+                );
+                assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn callback_error_message_has_no_engine_prefix() {
+        unsafe extern "C" fn fail(ctx: *mut libc::c_void, _: i32, _: *mut *mut libc::c_void) {
+            sqlite3_result_error(ctx, c"SQL error!".as_ptr(), -1);
+        }
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"fail".as_ptr(),
+                    0,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    Some(fail),
+                    None,
+                    None,
+                    None,
+                ),
+                SQLITE_OK
+            );
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"SELECT fail()".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    &mut error
+                ),
+                SQLITE_ERROR
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(error).to_str().unwrap(),
+                "SQL error!"
+            );
+            sqlite3_free(error.cast());
+            assert_eq!(
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_str()
+                    .unwrap(),
+                "SQL error!"
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
     #[test]
     fn scalar_registrations_are_connection_local() {
         unsafe {

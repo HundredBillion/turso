@@ -1008,7 +1008,7 @@ impl Value {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ExternalAggState {
     pub context: usize,
     pub state: *mut AggCtx,
@@ -1021,8 +1021,8 @@ pub struct ExternalAggState {
 }
 
 impl ExternalAggState {
-    pub(crate) fn finalize(&mut self) -> Result<Value> {
-        assert!(!self.finalized);
+    fn finalize(&mut self) -> Result<Value> {
+        crate::turso_assert!(!self.finalized, "external aggregate finalized twice");
         self.finalized = true;
         let mut final_value = unsafe { (self.finalize_fn)(self.context, self.state) };
         let value = Value::from_ffi_ref(&final_value);
@@ -1283,6 +1283,17 @@ pub enum AggContext {
 }
 
 impl AggContext {
+    /// Compute the final external aggregate value, consuming this context.
+    /// The `Drop` impl on `ExternalAggState` finalizes on any un-finalized
+    /// path (errors, statement abort).
+    pub(crate) fn compute_external(mut self) -> Result<Value> {
+        if let Self::External(ext_state) = &mut self {
+            ext_state.finalize()
+        } else {
+            panic!("AggContext::compute_external() expected External, found {self:?}");
+        }
+    }
+
     /// Get a mutable reference to the builtin payload as a slice
     pub(crate) fn payload_mut(&mut self) -> &mut [Value] {
         match self {
@@ -1301,17 +1312,6 @@ impl AggContext {
             Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_vec_mut() called on extension aggregate")
             }
-        }
-    }
-
-    /// Compute the final external aggregate value, consuming this context.
-    /// The `Drop` impl on `ExternalAggState` finalizes on any un-finalized
-    /// path (errors, statement abort).
-    pub fn compute_external(mut self) -> Result<Value> {
-        if let Self::External(ext_state) = &mut self {
-            ext_state.finalize()
-        } else {
-            panic!("AggContext::compute_external() expected External, found {self:?}");
         }
     }
 

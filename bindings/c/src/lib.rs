@@ -68,6 +68,9 @@ fn default_db_opts() -> DatabaseOpts {
     opts
 }
 
+/// The largest number of arguments of a user function, as in SQLite.
+const SQLITE_MAX_FUNCTION_ARG: ffi::c_int = 1000;
+
 /* generic error-codes */
 pub const SQLITE_OK: ffi::c_int = 0; /* Successful result */
 pub const SQLITE_ERROR: ffi::c_int = 1; /* Generic error */
@@ -2829,7 +2832,7 @@ pub unsafe extern "C" fn sqlite3_result_error(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sqlite3_aggregate_context(
+unsafe extern "C" fn sqlite3_aggregate_context(
     context: *mut ffi::c_void,
     n: ffi::c_int,
 ) -> *mut ffi::c_void {
@@ -3129,14 +3132,14 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
             inner
                 .inactive_collations
                 .insert(key, UserData { context, destroy });
-            conn.remove_external_collation(&name)
+            conn.unregister_external_collation(&name)
         }
         Some(cmp) => {
             let bridge = Box::into_raw(Box::new(CollationBridge {
                 cmp,
                 user_data: UserData { context, destroy },
             }));
-            conn.replace_external_collation(
+            conn.register_external_collation(
                 name,
                 bridge as usize,
                 collation_bridge_compare,
@@ -3187,7 +3190,7 @@ unsafe extern "C" fn collation_bridge_destroy(context: usize) {
 /// The pre-v2 registration entry point: identical to
 /// sqlite3_create_function_v2 without a destructor.
 #[no_mangle]
-pub unsafe extern "C" fn sqlite3_create_function(
+unsafe extern "C" fn sqlite3_create_function(
     db: *mut sqlite3,
     name: *const ffi::c_char,
     n_args: ffi::c_int,
@@ -3232,10 +3235,15 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
     let Ok(name) = CStr::from_ptr(name).to_str() else {
         return SQLITE_MISUSE;
     };
+    // The limits of SQLite's sqlite3CreateFunc: SQLITE_MAX_FUNCTION_ARG and
+    // a name of at most 255 bytes.
+    if !(-1..=SQLITE_MAX_FUNCTION_ARG).contains(&n_args) || name.len() > 255 {
+        return SQLITE_MISUSE;
+    }
     let name_c = CString::new(name).unwrap();
     // None deletes the function.
     let mut bridge = match (func, step, final_) {
-        (Some(func), _, _) => Some((func, None)),
+        (Some(func), None, None) => Some((func, None)),
         (None, Some(step), Some(final_)) => Some((step, Some(final_))),
         (None, None, None) => None,
         _ => return SQLITE_MISUSE,

@@ -201,10 +201,7 @@ unsafe extern "C" fn unregister_function(ctx: *mut c_void, name: *const c_char) 
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        if Arc::make_mut(&mut (*ext_ctx.syms).functions)
-            .remove(&name_str)
-            .is_none()
-        {
+        if !(*ext_ctx.syms).remove_functions(&name_str) {
             return ResultCode::NotFound;
         }
         if !ext_ctx.prepare_context_generation.is_null() {

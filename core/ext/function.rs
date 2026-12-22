@@ -230,7 +230,7 @@ impl ExtFunc {
                 let Register::Aggregate(aggregate) =
                     std::mem::replace(accumulator, Register::Value(Value::Null))
                 else {
-                    unreachable!("C aggregate requires C accumulator state");
+                    crate::turso_assert_unreachable!("C aggregate requires C accumulator state");
                 };
                 aggregate
                     .compute_external()

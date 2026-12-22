@@ -545,14 +545,14 @@ Modifiers:
 | Interface              | Status  | Comment |
 |------------------------|---------|---------|
 | sqlite3_open           | ✅ Yes     |         |
-| sqlite3_open_v2        | 🚧 Partial | URI filenames parsed; VFS parameter ignored |
+| sqlite3_open_v2        | 🚧 Partial | URI filenames parsed, with `mode=ro`, `rw`, `rwc` and `memory`; VFS parameter ignored |
 | sqlite3_open16         | ❌ No      |         |
 | sqlite3_close          | ✅ Yes     |         |
 | sqlite3_close_v2       | ✅ Yes     | Same as sqlite3_close |
 | sqlite3_db_filename    | ✅ Yes     |         |
 | sqlite3_db_config      | ❌ No      | Stub    |
 | sqlite3_db_handle      | ✅ Yes     |         |
-| sqlite3_db_readonly    | ❌ No      |         |
+| sqlite3_db_readonly    | ✅ Yes     |         |
 | sqlite3_db_status      | ❌ No      |         |
 | sqlite3_db_cacheflush  | ❌ No      |         |
 | sqlite3_db_release_memory | ❌ No   |         |
@@ -713,12 +713,12 @@ Modifiers:
 
 | Interface                    | Status  | Comment |
 |------------------------------|---------|---------|
-| sqlite3_create_function      | ❌ No      |         |
-| sqlite3_create_function_v2   | ❌ No      | Stub    |
+| sqlite3_create_function      | ✅ Yes     | UTF-8 only. `SQLITE_DETERMINISTIC` is ignored. |
+| sqlite3_create_function_v2   | ✅ Yes     | Scalars and aggregates, one for each connection. UTF-8 only. `SQLITE_DETERMINISTIC` is ignored. |
 | sqlite3_create_function16    | ❌ No      |         |
 | sqlite3_create_window_function | ❌ No    | Stub    |
-| sqlite3_aggregate_context    | ❌ No      | Stub    |
-| sqlite3_user_data            | ❌ No      | Stub    |
+| sqlite3_aggregate_context    | ✅ Yes     |         |
+| sqlite3_user_data            | ✅ Yes     |         |
 | sqlite3_context_db_handle    | ✅ Yes     |         |
 | sqlite3_get_auxdata          | ❌ No      |         |
 | sqlite3_set_auxdata          | ❌ No      |         |
@@ -746,8 +746,8 @@ Modifiers:
 
 | Interface                   | Status  | Comment |
 |-----------------------------|---------|---------|
-| sqlite3_create_collation    | ❌ No      |         |
-| sqlite3_create_collation_v2 | ❌ No      | Stub    |
+| sqlite3_create_collation    | ✅ Yes     | UTF-8 only |
+| sqlite3_create_collation_v2 | ✅ Yes     | UTF-8 only |
 | sqlite3_create_collation16  | ❌ No      |         |
 | sqlite3_collation_needed    | ❌ No      |         |
 | sqlite3_collation_needed16  | ❌ No      |         |
