@@ -5,11 +5,11 @@
 
 mod readonly;
 use crate::ast;
-use crate::connection::CompiledFlag;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
 use crate::security::roles::{RoleId, SessionRole};
+use crate::statement::StatementOrigin;
 use crate::types::IOResultOr;
 use crate::util::IOExt;
 #[cfg(feature = "io_memory_yield")]
@@ -24,13 +24,7 @@ use crate::UringIO;
 ))]
 use crate::WindowsIOCP;
 use crate::{
-    alloc, bail_corrupt_error,
-    busy::BusyHandler,
-    ext,
-    incremental::view::TransactionChanges,
-    io, io_error, io_yield_one, mvcc,
-    progress::ProgressHandler,
-    return_if_io,
+    alloc, bail_corrupt_error, ext, io, io_error, io_yield_one, mvcc, return_if_io,
     schema::{self, Schema},
     stats::{refresh_analyze_stats, refresh_analyze_stats_nonblock, RefreshAnalyzeStatsState},
     storage::{
@@ -46,24 +40,19 @@ use crate::{
     },
     sync::{
         self,
-        atomic::{
-            AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8,
-            AtomicUsize, Ordering,
-        },
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Arc, LazyLock, Mutex, RwLock, Weak,
     },
     turso_assert, turso_assert_greater_than_or_equal,
     types::{self, IOCompletions},
-    vdbe::metrics::ConnectionMetrics,
-    AtomicSyncMode, AtomicTempStore, AtomicTransactionState, Buffer, BufferPool, CipherMode,
-    Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, IOResult,
-    InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec, PageCodecId,
-    PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
-    TransactionState, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
+    Buffer, BufferPool, CipherMode, Completion, CompletionError, Connection, DatabaseStorage,
+    Dialect, EncryptionKey, IOResult, InternalVirtualTable, LimboError, MemoryIO, MvStore,
+    OpenFlags, PageCodec, PageCodecId, PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode,
+    SyscallIO, VirtualTable, Wal, WalFile, WalFileShared, IO,
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use readonly::ReadonlyStorage;
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
 use std::any::Any;
 #[cfg(host_shared_wal)]
 use std::path::Path;
@@ -90,10 +79,10 @@ pub struct DatabaseOpts {
     /// Open the database in MVCC mode. A database that is not in MVCC mode
     /// yet has its journal mode switched during open; read-only opens cannot
     /// write the conversion and keep the current mode.
-    pub enable_mvcc: bool,
-    pub enable_experimental_mvcc_passive_checkpoint: bool,
-    pub unsafe_testing: bool,
-    pub(crate) enable_load_extension: bool,
+    enable_mvcc: bool,
+    enable_experimental_mvcc_passive_checkpoint: bool,
+    pub(crate) unsafe_testing: bool,
+    enable_load_extension: bool,
 }
 
 impl DatabaseOpts {
@@ -216,7 +205,7 @@ impl EncryptionOpts {
 
     /// Parses the cipher name and the hex key, and checks that the key has the size that the
     /// cipher needs. It does not check the key against a database.
-    pub(crate) fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
+    fn parse(&self) -> Result<(CipherMode, EncryptionKey)> {
         let cipher = CipherMode::try_from(self.cipher.as_str())?;
         let key = EncryptionKey::from_hex_string(&self.hexkey)?;
         cipher.check_key_size(&key)?;
@@ -431,7 +420,7 @@ pub enum OpenDbAsyncPhase {
 }
 
 /// Result of [`Database::read_db_header_buf`].
-pub(crate) enum DbHeaderRead {
+enum DbHeaderRead {
     /// The full 512-byte header was read.
     Full(Arc<Buffer>),
     /// The file is shorter than the header. Only the first `len` bytes of
@@ -486,7 +475,9 @@ pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
-    ReadPage1 { pager: Box<Pager> },
+    /// The pager is in the `Arc` that the callers keep, so that it is not
+    /// moved to a new allocation when the initialization ends.
+    ReadPage1 { pager: Arc<Pager> },
 }
 
 impl Default for InitState {
@@ -548,20 +539,20 @@ enum HeaderValidationState {
     Start {
         init: InitState,
     },
-    /// Pager created; (re-entrant) header reads + validation. Holds the owned
-    /// `Pager` because `set_wal` needs `&mut Pager`; it is `Arc`-wrapped only
-    /// once validation completes. `is_readonly`/`log_exists` are captured in
-    /// `Start` (before the autovacuum check may force ReadOnly) so re-entry
-    /// observes the original values.
+    /// Pager created; (re-entrant) header reads + validation. The open holds
+    /// the only reference to the pager until validation completes, so
+    /// `set_wal` gets `&mut Pager` with `Arc::get_mut`. `is_readonly`/`log_exists`
+    /// are captured in `Start` (before the autovacuum check may force ReadOnly)
+    /// so re-entry observes the original values.
     Validate {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         is_readonly: bool,
         log_exists: bool,
     },
     /// A modified header (e.g. Legacy→WAL conversion) must be written to disk
     /// before the WAL is attached. `completion` is the in-flight write.
     WriteHeader {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         page: PageRef,
         open_mv_store: bool,
         completion: Option<Completion>,
@@ -570,7 +561,7 @@ enum HeaderValidationState {
     /// `OpenSharedWal` recovery scan; on host builds the WAL is produced
     /// synchronously (native, where `io.step` pumps).
     OpenWal {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         open_mv_store: bool,
         driver: Option<storage::wal::OpenSharedWal>,
         /// Set once the WAL of an empty database file has been thrown away
@@ -859,7 +850,7 @@ pub struct Database<
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
     /// The ranks of the enum types of this database, shared by all of its
     /// schemas.
-    pub(crate) enum_ranks: Arc<crate::type_ordering::EnumRanks>,
+    enum_ranks: Arc<crate::type_ordering::EnumRanks>,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -989,7 +980,7 @@ const CUSTOM_TYPES_REMOVED: &str =
 
 impl Database {
     /// Returns true if this database is backed by MemoryIO.
-    pub fn is_in_memory_db(&self) -> bool {
+    pub(crate) fn is_in_memory_db(&self) -> bool {
         is_memory_like(&self.path)
     }
 
@@ -1057,6 +1048,7 @@ impl Database {
             schema: Arc::new(Mutex::new(Arc::new({
                 let mut schema = dialect.new_schema(enable_custom_types)?;
                 schema.set_enum_ranks(Arc::clone(&enum_ranks));
+                schema.set_dialect(Arc::clone(&dialect));
                 schema
             }))),
             enum_ranks,
@@ -2006,8 +1998,10 @@ impl Database {
                                 .conn
                                 .as_ref()
                                 .expect("conn must be initialized in Init phase");
-                            state.mvcc_convert_stmt =
-                                Some(conn.prepare_ast_stmt(journal_mode_mvcc_pragma())?);
+                            state.mvcc_convert_stmt = Some(conn.prepare_ast_stmt_with_origin(
+                                journal_mode_mvcc_pragma(),
+                                StatementOrigin::EngineSchemaWrite,
+                            )?);
                         }
                         let stmt = state.mvcc_convert_stmt.as_mut().expect("created above");
                         return_if_io!(stmt.run_ignore_rows_nonblock());
@@ -2286,7 +2280,7 @@ impl Database {
         &self,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<Arc<dyn PageCodec>>,
-    ) -> Result<Pager> {
+    ) -> Result<Arc<Pager>> {
         let mut st = InitState::default();
         let result = self
             .io
@@ -2306,7 +2300,7 @@ impl Database {
         st: &mut InitState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
-    ) -> IOResultOr<Pager> {
+    ) -> IOResultOr<Arc<Pager>> {
         loop {
             match st {
                 InitState::AuthenticateHeader(header_st) => {
@@ -2339,7 +2333,7 @@ impl Database {
                     }
 
                     *st = InitState::ReadPage1 {
-                        pager: Box::new(pager),
+                        pager: Arc::new(pager),
                     };
                 }
                 InitState::ReadPage1 { pager } => {
@@ -2415,7 +2409,7 @@ impl Database {
                     let InitState::ReadPage1 { pager, .. } = std::mem::take(st) else {
                         unreachable!("state is ReadPage1");
                     };
-                    return Ok(IOResult::Done(*pager));
+                    return Ok(IOResult::Done(pager));
                 }
             }
         }
@@ -2469,7 +2463,7 @@ impl Database {
                     let is_readonly = self.open_flags.contains(OpenFlags::ReadOnly);
                     turso_assert!(pager.wal.is_none(), "Pager should have no WAL yet");
                     *st = HeaderValidationState::Validate {
-                        pager: Box::new(pager),
+                        pager,
                         is_readonly,
                         log_exists,
                     };
@@ -2820,7 +2814,9 @@ impl Database {
                         self.shared_wal.read().last_checksum_and_max_frame();
                     let wal =
                         self.build_wal(last_checksum_and_max_frame, pager.buffer_pool.clone())?;
-                    pager.set_wal(wal);
+                    Arc::get_mut(&mut pager)
+                        .expect("the open holds the only reference to its pager")
+                        .set_wal(wal);
 
                     // Clear page cache after attaching WAL since pages may have been cached
                     // from disk reads before WAL was attached. The WAL may contain newer
@@ -2846,13 +2842,13 @@ impl Database {
                         self.mv_store.store(Some(mv_store));
                     }
 
-                    return Ok(IOResult::Done(Arc::new(*pager)));
+                    return Ok(IOResult::Done(pager));
                 }
             }
         }
     }
 
-    pub fn get_database_canonical_path(&self) -> String {
+    pub(crate) fn get_database_canonical_path(&self) -> String {
         if self.is_in_memory_db() {
             // For in-memory databases, SQLite shows empty string
             String::new()
@@ -3024,7 +3020,8 @@ impl Database {
                         })
                 },
             );
-            let completion = file.pread(offset, Completion::new_read(buffer.clone(), complete))?;
+            let completion =
+                file.pread(offset, Completion::new_read_boxed(buffer.clone(), complete))?;
             self.io.wait_for_completion(completion)?;
         }
         Ok(())
@@ -3168,7 +3165,7 @@ impl Database {
                         opts,
                         ConnectionContext::default(),
                         false,
-                        Some(Arc::new(pager)),
+                        Some(pager),
                         StatsRefresh::Deferred,
                     )?;
                     state.conn = Some(conn.clone());
@@ -3224,7 +3221,7 @@ impl Database {
         } else {
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
-            Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
+            self._init(encryption_key.as_ref(), page_codec.clone())?
         };
         turso_assert!(
             pager.is_authenticated(),
@@ -3312,113 +3309,16 @@ impl Database {
                 "connection pager has not completed authentication".into(),
             ));
         }
-        // The connection shares the maps of the built-in symbols until it
-        // changes one of them.
-        let syms = self.builtin_syms.read().clone();
-        let conn = Arc::new(Connection {
-            db: self.clone(),
-            main_readonly: readonly,
-            context: context.value,
-            hooks: context.hooks,
-            pager: ArcSwap::new(pager),
-            schema: RwLock::new(self.schema.lock().clone()),
-            database_schemas: RwLock::new(HashMap::default()),
-            auto_commit: AtomicBool::new(true),
-            explicit_transaction_start: RwLock::new(None),
-            command_times: RwLock::new(None),
-            transaction_state: AtomicTransactionState::new(TransactionState::None),
-            poisoned_tx: AtomicBool::new(false),
-            last_insert_rowid: AtomicI64::new(0),
-            changes: AtomicI64::new(0),
-            total_changes: AtomicI64::new(0),
-            syms: parking_lot::RwLock::new(syms),
-            _shared_cache: false,
-            cache_size: AtomicI32::new(default_cache_size),
-            next_page_size: AtomicU32::new(0),
-            wal_auto_actions: AtomicU8::new(WalAutoActions::all_enabled().bits()),
-            wal_autocheckpoint: AtomicU32::new(1000),
-            #[cfg(feature = "conn_raw_api")]
-            portable_logical_changes_enabled: AtomicBool::new(false),
-            #[cfg(feature = "conn_raw_api")]
-            mvcc_log_metadata: RwLock::new(HashMap::default()),
-            capture_data_changes: RwLock::new(None),
-            cdc_transaction_id: AtomicI64::new(-1),
-            closed: AtomicBool::new(false),
-            temp: crate::connection::TempDbContext::new(),
-            attached_databases: RwLock::new(DatabaseCatalog::new()),
-            qualifiers: crate::Qualifiers::default(),
-            search_path: RwLock::new(None),
-            has_non_main_pagers: AtomicBool::new(false),
-            query_only: CompiledFlag::new(false),
-            tx_read_only: CompiledFlag::new(false),
-            vdbe_trace: AtomicBool::new(false),
-            dml_require_where: CompiledFlag::new(false),
-            count_changes: CompiledFlag::new(false),
-            fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
-            dqs_dml: CompiledFlag::new(true),
-            sequence_inner_retries: AtomicU64::new(0),
-            #[cfg(feature = "test_helper")]
-            test_nondet_counter: AtomicI64::new(0),
-            mv_tx: RwLock::new(None),
-            attached_mv_txs: RwLock::new(HashMap::default()),
-            #[cfg(any(test, injected_yields))]
-            yield_injector: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            failure_injector: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            yield_instance_id_counter: AtomicU64::new(1),
-            transaction_changes: TransactionChanges::with_io(self.io.clone()),
-            maintenance_program_cache:
-                crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
-            metrics: RwLock::new(ConnectionMetrics::new()),
-            nestedness: AtomicI32::new(0),
-            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
-            executing_triggers: crate::connection::TriggerStack::new("execution"),
+        let conn = Connection::new(
+            self,
+            role,
+            is_mvcc_bootstrap_connection,
+            pager,
             encryption_key,
-            sync_mode: AtomicSyncMode::new(SyncMode::Full),
-            temp_store: AtomicTempStore::new(TempStore::Default),
-            data_sync_retry: AtomicBool::new(false),
-            busy_handler: RwLock::new(BusyHandler::None),
-            progress_handler: ProgressHandler::new(),
-            query_timeout_ms: AtomicU64::new(0),
-            interrupt_requested: AtomicBool::new(false),
-            is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
-            full_column_names: CompiledFlag::new(false),
-            short_column_names: CompiledFlag::new(true),
-            #[cfg(feature = "simulator")]
-            subquery_unnesting_mode: crate::connection::AtomicSubqueryUnnestingMode::new(
-                crate::connection::SubqueryUnnestingMode::Auto,
-            ),
-            enable_load_extension: AtomicBool::new(self.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(false),
-            namespace_being_dropped: RwLock::new(None),
-            defer_fk_pragma: CompiledFlag::new(false),
-            fk_deferred_violations: AtomicIsize::new(0),
-            triggers_enabled: CompiledFlag::new(true),
-            writes_stored_values: CompiledFlag::new(false),
-            n_active_writes: AtomicI32::new(0),
-            n_active_root_statements: AtomicI32::new(0),
-            n_active_blob_statements: AtomicI32::new(0),
-            n_active_read_statements: AtomicI32::new(0),
-            n_active_destroy_statements: AtomicI32::new(0),
-            n_active_mvcc_commits: AtomicI32::new(0),
-            statement_activity: Arc::new(Mutex::new(
-                crate::connection::StatementActivity::default(),
-            )),
-            check_constraints_pragma: CompiledFlag::new(false),
-            automatic_index_pragma: CompiledFlag::new(true),
-            vtab_txn_states: RwLock::new(HashSet::default()),
-            index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
-            has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
-            named_savepoints: RwLock::new(Vec::new()),
-            schema_reparse_in_progress: AtomicBool::new(false),
-            prepare_context_generation: AtomicU64::new(0),
-            session_role: role,
-            current_role: RwLock::new(role),
-            sequence_currvals: RwLock::new(HashMap::default()),
-        });
-        self.n_connections
-            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+            default_cache_size,
+            context,
+            readonly,
+        );
         Ok(conn)
     }
 
@@ -3732,7 +3632,7 @@ impl Database {
     }
 
     #[cfg(host_shared_wal)]
-    pub(crate) fn open_shared_wal_coordination_for_open(
+    fn open_shared_wal_coordination_for_open(
         &self,
     ) -> Result<Option<Arc<MappedSharedWalCoordination>>> {
         self.open_shared_wal_coordination_inner()
@@ -4330,6 +4230,7 @@ impl Database {
             .dialect
             .new_schema(self.experimental_custom_types_enabled())?;
         schema.set_enum_ranks(Arc::clone(&self.enum_ranks));
+        schema.set_dialect(Arc::clone(&self.dialect));
         Ok(schema)
     }
 
@@ -4386,7 +4287,7 @@ impl Database {
         self.dialect.as_ref()
     }
 
-    pub fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
+    pub(crate) fn register_virtual_table(&self, table: Arc<VirtualTable>) -> Result<String> {
         let name = table.name.clone();
         self.with_schema_mut(|schema| schema.add_virtual_table(NamespaceId::ROOT, table))?;
         Ok(name)
@@ -4420,43 +4321,43 @@ impl Database {
         self.mv_store.load()
     }
 
-    pub fn experimental_views_enabled(&self) -> bool {
+    pub(crate) fn experimental_views_enabled(&self) -> bool {
         self.opts.enable_views
     }
 
-    pub fn experimental_index_method_enabled(&self) -> bool {
+    pub(crate) fn experimental_index_method_enabled(&self) -> bool {
         self.opts.enable_index_method
     }
 
-    pub fn experimental_custom_types_enabled(&self) -> bool {
+    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
         self.opts.enable_custom_types || self.dialect.requires_custom_types()
     }
 
-    pub fn experimental_encryption_enabled(&self) -> bool {
+    pub(crate) fn experimental_encryption_enabled(&self) -> bool {
         self.opts.enable_encryption
     }
 
-    pub fn experimental_autovacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_autovacuum_enabled(&self) -> bool {
         self.opts.enable_autovacuum
     }
 
-    pub fn experimental_vacuum_enabled(&self) -> bool {
+    pub(crate) fn experimental_vacuum_enabled(&self) -> bool {
         self.opts.enable_vacuum
     }
 
-    pub fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
+    pub(crate) fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
         self.opts.enable_experimental_mvcc_passive_checkpoint
     }
 
-    pub fn experimental_attach_enabled(&self) -> bool {
+    pub(crate) fn experimental_attach_enabled(&self) -> bool {
         self.opts.enable_attach
     }
 
-    pub fn experimental_multiprocess_wal_enabled(&self) -> bool {
+    pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.opts.enable_multiprocess_wal
     }
 
-    pub fn experimental_without_rowid_enabled(&self) -> bool {
+    pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {
         self.opts.enable_without_rowid
     }
 
@@ -4527,7 +4428,9 @@ impl DatabaseCatalog {
     pub(crate) fn new() -> Self {
         Self {
             index_to_data: HashMap::default(),
-            allocated: vec![3], // 0 | 1, as those are reserved for main and temp
+            // Most connections attach no database, so the first attach makes
+            // the bitmap.
+            allocated: Vec::new(),
         }
     }
 
@@ -4571,6 +4474,9 @@ impl DatabaseCatalog {
     }
 
     fn allocate_index(&mut self) -> usize {
+        if self.allocated.is_empty() {
+            self.allocated.push(3); // 0 | 1, as those are reserved for main and temp
+        }
         for word_idx in 0..self.allocated.len() {
             let word = self.allocated[word_idx];
 
@@ -4670,7 +4576,7 @@ mod database_tests {
                     .new_connection(
                         crate::security::roles::RoleId::SUPERUSER,
                         false,
-                        Arc::new(pager),
+                        pager,
                         key,
                         0,
                         super::ConnectionContext::default(),

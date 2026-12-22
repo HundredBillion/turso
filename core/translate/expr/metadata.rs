@@ -2,10 +2,10 @@ use super::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
-    pub jump_if_condition_is_true: bool,
-    pub jump_target_when_true: BranchOffset,
-    pub jump_target_when_false: BranchOffset,
-    pub jump_target_when_null: BranchOffset,
+    pub(crate) jump_if_condition_is_true: bool,
+    pub(crate) jump_target_when_true: BranchOffset,
+    pub(crate) jump_target_when_false: BranchOffset,
+    pub(crate) jump_target_when_null: BranchOffset,
 }
 
 impl ConditionMetadata {
@@ -92,7 +92,7 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
+fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,
@@ -196,27 +196,6 @@ macro_rules! expect_arguments_max {
         };
 
         args
-    }};
-}
-
-/// Translate a function that is desugared into a dedicated variadic-argument instruction.
-/// Evaluates all args into consecutive registers, then emits the instruction.
-/// The instruction must have fields `start_reg`, `count`, and `dest`.
-///
-/// Used by: Array (MakeArray), struct_pack (also MakeArray).
-macro_rules! translate_variadic_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     $Insn:ident) => {{
-        let start_reg = $program.alloc_registers($args.len());
-        for (i, arg) in $args.iter().enumerate() {
-            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
-        }
-        $program.emit_insn(Insn::$Insn {
-            start_reg,
-            count: $args.len(),
-            dest: $dest,
-        });
-        Ok($dest)
     }};
 }
 

@@ -11,7 +11,7 @@ use super::plan::{ResultSetColumn, TableReferences};
 use crate::schema::{Schema, Table};
 use crate::statement::{ColumnTypeInfo, ColumnTypeKind};
 
-pub(crate) fn result_column_types(
+pub(super) fn result_column_types(
     result_columns: &[ResultSetColumn],
     table_references: &TableReferences,
     resolver: &Resolver,
@@ -20,7 +20,7 @@ pub(crate) fn result_column_types(
     result_columns
         .iter()
         .map(|result_column| {
-            let info = if let Some(ty) = &result_column.values_condition_type {
+            let info = if let Some(ty) = &result_column.values_type {
                 expression_type(ty, resolver.schema())
             } else {
                 match &result_column.expr {
@@ -47,6 +47,25 @@ pub(crate) fn result_column_types(
                     None
                 }
             }
+        })
+        .collect()
+}
+
+/// The type information of result columns with the typer's `types`.
+pub(super) fn typed_result_column_types(types: &[ast::ValueType]) -> Vec<Option<ColumnTypeInfo>> {
+    types
+        .iter()
+        .map(|value_type| {
+            // FIXME(pg-catalog): the type name is the dialect's (format_type), and the typer
+            // does not return it. A typed dialect's client reads `dialect_type`.
+            Some(ColumnTypeInfo {
+                declared_name: String::new(),
+                array_dimensions: 0,
+                base_type: None,
+                kind: ColumnTypeKind::Builtin,
+                output: None,
+                dialect_type: Some(value_type.ty),
+            })
         })
         .collect()
 }

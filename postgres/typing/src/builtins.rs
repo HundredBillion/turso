@@ -1,23 +1,22 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use turso_ast as ast;
 use turso_pg_catalog::{
-    PgCast, PgOperator, PgProc, PgType, PG_AMOP, PG_CAST, PG_NAMESPACE, PG_OPERATOR, PG_OPFAMILY,
-    PG_TYPE,
+    PgCast, PgOperator, PgProc, PgType, PG_AMOP, PG_CAST, PG_OPERATOR, PG_OPFAMILY, PG_PROC,
 };
 
 use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
+use crate::resolve::{
+    CastMethod, CastRow as ResolverCastRow, Catalog as ResolverCatalog, ProcRow, TypeKind, TypeRow,
+};
+use crate::Coercion;
 
 /// The built-in rows of the PostgreSQL 18 catalogs.
 pub struct Builtins;
 
 impl Catalog for Builtins {
     fn type_oid(&self, name: &str) -> Option<u32> {
-        PG_TYPE
-            .iter()
-            // Only pg_catalog is searched; types in other built-in schemas such
-            // as information_schema are not found by an unqualified name.
-            // FIXME(pg-search-path): search the schemas of search_path.
-            .find(|row| row.typname == name && row.typnamespace == pg_catalog())
-            .map(|row| row.oid)
+        Some(PgType::by_name(turso_pg_catalog::PG_CATALOG_NAMESPACE, name)?.oid)
     }
 
     fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow> {
@@ -109,11 +108,118 @@ fn btree() -> u32 {
         .expect("pg_am has btree")
 }
 
-/// The oid of schema pg_catalog.
-fn pg_catalog() -> u32 {
-    PG_NAMESPACE
+struct Proc {
+    row: &'static PgProc,
+    arg_types: Vec<i64>,
+}
+
+struct Tables {
+    casts: HashMap<(i64, i64), ResolverCastRow>,
+    procs: HashMap<&'static str, Vec<Proc>>,
+}
+
+static TABLES: LazyLock<Tables> = LazyLock::new(|| {
+    let casts = PG_CAST
         .iter()
-        .find(|row| row.nspname == "pg_catalog")
-        .map(|row| row.oid)
-        .expect("pg_namespace has pg_catalog")
+        .map(|cast| {
+            let context = match cast.castcontext {
+                'i' => Coercion::Implicit,
+                'a' => Coercion::Assignment,
+                _ => Coercion::Explicit,
+            };
+            let method = match cast.castmethod {
+                'f' => CastMethod::Function(i64::from(cast.castfunc)),
+                'i' => CastMethod::InputOutput,
+                _ => CastMethod::Binary,
+            };
+            (
+                (i64::from(cast.castsource), i64::from(cast.casttarget)),
+                ResolverCastRow { context, method },
+            )
+        })
+        .collect();
+    let mut procs: HashMap<&'static str, Vec<Proc>> = HashMap::new();
+    for row in PG_PROC.iter() {
+        procs.entry(row.proname).or_default().push(Proc {
+            row,
+            arg_types: row.proargtypes.iter().map(|oid| i64::from(*oid)).collect(),
+        });
+    }
+    Tables { casts, procs }
+});
+
+impl TypeRow {
+    /// Read the same columns for a built-in row and a stored row.
+    fn from_pg_type(ty: &PgType<&str>) -> Option<Self> {
+        Some(Self {
+            base: i64::from(ty.typbasetype),
+            category: ty.typcategory,
+            is_preferred: ty.typispreferred,
+            kind: match ty.typtype {
+                'c' => TypeKind::Composite,
+                'd' => TypeKind::Domain,
+                'e' => TypeKind::Enum,
+                'p' => TypeKind::Pseudo,
+                'r' => TypeKind::Range,
+                'm' => TypeKind::Multirange,
+                _ => TypeKind::Base,
+            },
+            array_element: if is_true_array(ty) {
+                i64::from(ty.typelem)
+            } else {
+                0
+            },
+            array_type: i64::from(ty.typarray),
+        })
+    }
+}
+
+/// Whether the subscript function of the type is `array_subscript_handler`,
+/// which makes the type a true array (`IsTrueArrayType`).
+fn is_true_array(ty: &PgType<&str>) -> bool {
+    PgProc::by_oid(ty.typsubscript)
+        .is_some_and(|handler| handler.proname == "array_subscript_handler")
+}
+
+impl ResolverCatalog for Builtins {
+    fn pg_type(&self, oid: i64) -> Option<TypeRow> {
+        let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
+        TypeRow::from_pg_type(ty)
+    }
+
+    fn pg_type_oid(&self, name: &str) -> Option<i64> {
+        self.type_oid(name).map(i64::from)
+    }
+
+    fn pg_cast(&self, source: i64, target: i64) -> Option<ResolverCastRow> {
+        TABLES.casts.get(&(source, target)).copied()
+    }
+
+    fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>> {
+        TABLES
+            .procs
+            .get(name)
+            .map(|procs| {
+                procs
+                    .iter()
+                    .map(|proc| ProcRow {
+                        oid: i64::from(proc.row.oid),
+                        namespace: i64::from(proc.row.pronamespace),
+                        kind: proc.row.prokind,
+                        arg_types: &proc.arg_types,
+                        result: i64::from(proc.row.prorettype),
+                        variadic: i64::from(proc.row.provariadic),
+                        default_count: usize::try_from(proc.row.pronargdefaults).unwrap_or(0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn format_type_name(&self, oid: i64) -> String {
+        u32::try_from(oid)
+            .ok()
+            .and_then(PgType::by_oid)
+            .map_or_else(|| "???".to_string(), |ty| ty.typname.to_string())
+    }
 }

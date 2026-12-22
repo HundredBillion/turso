@@ -31,12 +31,20 @@ fn builtin_catalog(
     rules: &'static dyn IdentRules,
     enable_custom_types: bool,
 ) -> crate::Result<SchemaBuilder> {
-    for (name, table) in pragma_tables()? {
+    let pragma_tables = pragma_tables()?;
+    #[cfg(feature = "json")]
+    let json_tables = json_tables()?;
+    #[cfg(not(feature = "json"))]
+    let json_tables: &[(Arc<str>, Arc<Table>)] = &[];
+    // Each database makes a schema with these shared tables. Added one at a
+    // time, they grew the map of its tables four times.
+    builder = builder.reserve_tables(pragma_tables.len() + json_tables.len());
+
+    for (name, table) in pragma_tables {
         builder = builder.table(Arc::clone(name), with_rules(table, rules));
     }
 
-    #[cfg(feature = "json")]
-    for (name, table) in json_tables()? {
+    for (name, table) in json_tables {
         let name = match rules.key(name) {
             std::borrow::Cow::Borrowed(_) => Arc::clone(name),
             std::borrow::Cow::Owned(key) => Arc::from(key),
@@ -69,9 +77,10 @@ fn pragma_tables() -> crate::Result<&'static [(Arc<str>, Arc<Table>)]> {
     let tables = PragmaVirtualTable::functions()
         .into_iter()
         .map(|(tab, columns)| {
+            let name = format!("pragma_{}", tab.pragma_name);
             let vtab = VirtualTable {
-                name: format!("pragma_{}", tab.pragma_name),
-                columns: VirtualTable::columns_from_definitions(&columns)?,
+                columns: VirtualTable::columns_from_definitions(&name, &columns, None)?,
+                name,
                 strict: false,
                 kind: VTabKind::TableValuedFunction,
                 vtab_type: VirtualTableType::Pragma(tab),

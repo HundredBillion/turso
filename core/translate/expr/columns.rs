@@ -1,4 +1,5 @@
 use super::*;
+use crate::translate::alter::add_column_leaves_default_unstored;
 use crate::translate::emitter::gencol::emit_virtual_column_store;
 
 /// Read a single column from a BTreeTable cursor, transparently computing
@@ -98,7 +99,7 @@ pub(super) fn do_emit_table_column(
         }
         _ => {
             emit_stored_column(program, cursor_id, column_index, target_register, resolver)?;
-            maybe_apply_affinity(column.ty(), target_register, program);
+            maybe_apply_affinity(column, target_register, program);
         }
     }
     Ok(())
@@ -119,10 +120,26 @@ pub fn emit_stored_column(
     let encoded_default = match table.as_ref() {
         Some(table) => {
             let column = &table.columns()[column_index];
-            let custom_type = resolver
-                .schema()
-                .resolve_type(&column.ty_str, table.is_strict)?;
-            match (column.bound_default(), custom_type) {
+            let custom_type = match column.value_type() {
+                // The typer gave the column its type, so it has no SQLite custom type.
+                Some(_) => None,
+                None => resolver
+                    .schema()
+                    .resolve_type(&column.ty_str, table.is_strict)?,
+            };
+            // Only a row written before ADD COLUMN lacks the column, and ADD
+            // COLUMN leaves only a constant default unstored. Every row stores
+            // a column with another default, so that default is not compiled
+            // here. Its compilation can fail when the rows are fine: a
+            // dialect can change what a function that the default calls
+            // stands for.
+            let unstored_default = column.bound_default().filter(|_| {
+                column
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| add_column_leaves_default_unstored(default))
+            });
+            match (unstored_default, custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
                 (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))
@@ -221,13 +238,16 @@ pub(crate) fn emit_encoded_default(
                 &sources,
             )?;
         }
-        DefaultTarget::Register(_) => crate::translate::emitter::new_values::emit_assignment_cast(
-            program,
-            resolver,
-            column,
-            target_register,
-            &|| source.clone(),
-        )?,
+        DefaultTarget::Register(_) => {
+            resolver.typing.reject_untyped_assignment()?;
+            crate::translate::emitter::new_values::emit_assignment_cast(
+                program,
+                resolver,
+                column,
+                target_register,
+                &|| source.clone(),
+            )?
+        }
     }
     emit_custom_type_encode_columns(
         program,

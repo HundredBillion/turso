@@ -1233,7 +1233,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "core_tester"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1790,7 +1790,7 @@ checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 
 [[package]]
 name = "differential-fuzzer"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -1810,6 +1810,8 @@ dependencies = [
  "tracing-subscriber",
  "turso_core",
  "turso_parser",
+ "turso_pg",
+ "turso_pg_client",
  "turso_sqlite",
 ]
 
@@ -3502,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_completion"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "mimalloc",
  "turso_ext",
@@ -3510,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_crypto"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -3523,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_csv"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "csv",
  "mimalloc",
@@ -3533,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_fuzzy"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "mimalloc",
  "turso_ext",
@@ -3541,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_ipaddr"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "ipnetwork",
  "mimalloc",
@@ -3550,7 +3552,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_regexp"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "mimalloc",
  "regex",
@@ -3559,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_sim"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -3598,7 +3600,7 @@ dependencies = [
 
 [[package]]
 name = "limbo_sqlite_test_ext"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "cc",
 ]
@@ -4852,7 +4854,7 @@ dependencies = [
 
 [[package]]
 name = "py-turso"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "pyo3",
@@ -4933,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "query-result-oracle"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 
 [[package]]
 name = "quick-error"
@@ -6136,14 +6138,16 @@ dependencies = [
 
 [[package]]
 name = "sql_gen"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anarchist-readable-name-generator-lib",
+ "pg_query",
  "proptest",
  "rand 0.9.4",
  "serde",
  "sql_gen_macros",
  "strum",
+ "turso_pg_client",
 ]
 
 [[package]]
@@ -6157,7 +6161,7 @@ dependencies = [
 
 [[package]]
 name = "sql_gen_prop"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anarchist-readable-name-generator-lib",
  "proptest",
@@ -6168,7 +6172,7 @@ dependencies = [
 
 [[package]]
 name = "sql_generation"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anarchist-readable-name-generator-lib",
  "anyhow",
@@ -6645,7 +6649,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tatp"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "clap",
  "libc",
@@ -7152,7 +7156,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "turso"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7167,6 +7171,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde_json",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.16",
  "tokio",
@@ -7180,7 +7185,7 @@ dependencies = [
 
 [[package]]
 name = "turso-dbhash"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "clap",
  "hex",
@@ -7192,7 +7197,7 @@ dependencies = [
 
 [[package]]
 name = "turso-java"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "jni",
  "thiserror 2.0.16",
@@ -7202,7 +7207,7 @@ dependencies = [
 
 [[package]]
 name = "turso-join-benchmark"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -7213,7 +7218,7 @@ dependencies = [
 
 [[package]]
 name = "turso-txn-latency"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "clap",
  "libc",
@@ -7224,9 +7229,10 @@ dependencies = [
 
 [[package]]
 name = "turso_ast"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "bitflags 2.13.2",
+ "compact_str",
  "miette",
  "serde",
  "strum",
@@ -7237,7 +7243,7 @@ dependencies = [
 
 [[package]]
 name = "turso_benches"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "asserting",
  "codspeed-criterion-compat",
@@ -7255,7 +7261,7 @@ dependencies = [
 
 [[package]]
 name = "turso_cli"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "base64",
@@ -7301,7 +7307,7 @@ dependencies = [
 
 [[package]]
 name = "turso_core"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "aegis",
  "aes",
@@ -7319,6 +7325,7 @@ dependencies = [
  "cfg_aliases",
  "cfg_block",
  "chrono",
+ "compact_str",
  "crc32c",
  "crc32fast",
  "crossbeam-epoch",
@@ -7338,6 +7345,7 @@ dependencies = [
  "libloading 0.8.6",
  "libm",
  "loom",
+ "memchr",
  "memory-stats",
  "miette",
  "num-traits",
@@ -7386,7 +7394,7 @@ dependencies = [
 
 [[package]]
 name = "turso_ext"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "chrono",
  "getrandom 0.4.2",
@@ -7395,7 +7403,7 @@ dependencies = [
 
 [[package]]
 name = "turso_ext_tests"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "env_logger",
  "lazy_static",
@@ -7406,7 +7414,7 @@ dependencies = [
 
 [[package]]
 name = "turso_macros"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7415,7 +7423,7 @@ dependencies = [
 
 [[package]]
 name = "turso_node"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "chrono",
  "napi",
@@ -7430,7 +7438,7 @@ dependencies = [
 
 [[package]]
 name = "turso_parser"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "codspeed-criterion-compat",
  "criterion",
@@ -7442,10 +7450,12 @@ dependencies = [
 
 [[package]]
 name = "turso_pg"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
+ "anodized",
  "bitflags 2.13.2",
  "chrono",
+ "getrandom 0.4.2",
  "hex",
  "parking_lot",
  "pg_query",
@@ -7456,6 +7466,7 @@ dependencies = [
  "strum",
  "tempfile",
  "tracing",
+ "turso_ast",
  "turso_core",
  "turso_ext",
  "turso_macros",
@@ -7464,12 +7475,13 @@ dependencies = [
  "turso_pg_client",
  "turso_pg_parser",
  "turso_pg_typing",
+ "turso_pg_tz",
  "turso_sqlite",
 ]
 
 [[package]]
 name = "turso_pg_catalog"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "ryu",
  "turso_pg_catalog_gen",
@@ -7477,7 +7489,7 @@ dependencies = [
 
 [[package]]
 name = "turso_pg_catalog_gen"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "chumsky",
  "prettyplease",
@@ -7489,14 +7501,14 @@ dependencies = [
 
 [[package]]
 name = "turso_pg_client"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "thiserror 2.0.16",
 ]
 
 [[package]]
 name = "turso_pg_dump_fuzzer"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -7512,18 +7524,19 @@ dependencies = [
 
 [[package]]
 name = "turso_pg_parser"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "criterion",
  "pg_query",
  "phf",
  "thiserror 2.0.16",
  "turso_ast",
+ "turso_pg_catalog",
 ]
 
 [[package]]
 name = "turso_pg_regress"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -7533,11 +7546,11 @@ dependencies = [
 
 [[package]]
 name = "turso_pg_scanner"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 
 [[package]]
 name = "turso_pg_server"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7549,13 +7562,14 @@ dependencies = [
  "turso_core",
  "turso_macros",
  "turso_pg",
+ "turso_pg_catalog",
  "turso_pg_client",
  "turso_pg_parser",
 ]
 
 [[package]]
 name = "turso_pg_tests"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -7568,7 +7582,6 @@ dependencies = [
  "rusqlite",
  "serial_test",
  "similar-asserts",
- "sql_generation",
  "tempfile",
  "test-log",
  "tokio",
@@ -7585,15 +7598,28 @@ dependencies = [
 
 [[package]]
 name = "turso_pg_typing"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "turso_ast",
+ "turso_macros",
  "turso_pg_catalog",
 ]
 
 [[package]]
+name = "turso_pg_tz"
+version = "0.9.0-pre.10"
+
+[[package]]
+name = "turso_pg_tz_gen"
+version = "0.9.0-pre.10"
+dependencies = [
+ "clap",
+ "tempfile",
+]
+
+[[package]]
 name = "turso_sdk_kit"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "bindgen 0.69.5",
  "env_logger",
@@ -7611,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sdk_kit_macros"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7637,7 +7663,7 @@ dependencies = [
 
 [[package]]
 name = "turso_serverless_conformance"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "base64",
  "reqwest",
@@ -7648,7 +7674,7 @@ dependencies = [
 
 [[package]]
 name = "turso_serverless_differential"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "hegeltest",
  "serde_json",
@@ -7660,7 +7686,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sqlite"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -7670,7 +7696,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sqlite3"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "cc",
  "env_logger",
@@ -7689,7 +7715,7 @@ dependencies = [
 
 [[package]]
 name = "turso_stress"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "antithesis_sdk",
  "clap",
@@ -7699,6 +7725,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "shuttle",
+ "sql_generation",
  "tempfile",
  "tokio",
  "tracing-appender",
@@ -7710,7 +7737,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sync_engine"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "aristo",
  "base64",
@@ -7741,7 +7768,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sync_js"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "genawaiter",
  "napi",
@@ -7756,7 +7783,7 @@ dependencies = [
 
 [[package]]
 name = "turso_sync_sdk_kit"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "bindgen 0.69.5",
  "bytes",
@@ -7777,7 +7804,7 @@ dependencies = [
 
 [[package]]
 name = "turso_whopper"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "clap",
@@ -7799,7 +7826,7 @@ dependencies = [
 
 [[package]]
 name = "tursopg"
-version = "0.9.0-pre.9"
+version = "0.9.0-pre.10"
 dependencies = [
  "anyhow",
  "cfg-if",

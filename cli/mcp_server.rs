@@ -86,6 +86,8 @@ impl StmtClass {
             | Stmt::CreateDomain { .. }
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
+            | Stmt::CreateFunction { .. }
+            | Stmt::DropFunction { .. }
             | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
             | Stmt::CreateSchema { .. }
@@ -246,7 +248,7 @@ impl TursoMcpServer {
         }
     }
 
-    pub fn run(&self) -> Result<()> {
+    pub(crate) fn run(&self) -> Result<()> {
         let stdout = io::stdout();
         let mut stdout_lock = stdout.lock();
 

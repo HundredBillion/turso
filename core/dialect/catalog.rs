@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
     translate::{
         emitter::Resolver,
         schema::{
@@ -261,6 +261,8 @@ pub enum CatalogCmd<'a> {
     DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
+    CreateFunction(CreateFunction<'a>),
+    DropFunction(DropFunction<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -306,6 +308,14 @@ pub enum DependentObject {
         namespace: NamespaceId,
         name: String,
     },
+    /// A foreign key of the table `table` of `namespace`, another table,
+    /// that references the relation. `constraint` is the name of the key as
+    /// the dialect shows it.
+    ForeignKey {
+        namespace: NamespaceId,
+        table: String,
+        constraint: String,
+    },
 }
 
 /// An index of a PRIMARY KEY or UNIQUE constraint, with the register that
@@ -330,6 +340,10 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The index as the engine resolved the statement: which key is a
+    /// column of the table and which is an expression. Its root page is not
+    /// known yet.
+    pub index: &'a Index,
     pub root_reg: usize,
 }
 
@@ -348,6 +362,10 @@ pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub root_reg: usize,
+    /// The sequence as the engine runs it.
+    pub sequence: &'a crate::schema::Sequence,
+    /// The integer type that the statement names.
+    pub data_type: Option<&'a ast::Type>,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that
@@ -488,6 +506,9 @@ pub struct AddColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The new column as the statement defines it, with the names of its
+    /// constraints.
+    pub definition: &'a ast::ColumnDefinition,
     pub statement: &'a str,
 }
 
@@ -504,6 +525,8 @@ pub struct AddConstraint<'a> {
     pub constraint_name: Option<&'a str>,
     /// The automatic index of a new UNIQUE constraint.
     pub automatic_index: Option<&'a AutomaticIndex>,
+    /// The set of a new UNIQUE constraint, one of the sets of `table`.
+    pub unique_set: Option<&'a UniqueSet>,
     pub statement: &'a str,
 }
 
@@ -513,6 +536,8 @@ pub struct DropColumn<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub table: &'a BTreeTable,
+    /// The position that the dropped column had in the table.
+    pub column_index: usize,
     pub statement: &'a str,
 }
 
@@ -549,6 +574,15 @@ pub struct CreateVirtualTable<'a> {
 pub struct CreateType<'a> {
     pub name: &'a str,
     pub sql: &'a TypeText,
+    pub domain: Option<DomainDefinition<'a>>,
+}
+
+/// Properties of a domain that a catalog stores apart from its SQL.
+#[derive(Debug, Clone, Copy)]
+pub struct DomainDefinition<'a> {
+    pub base: &'a str,
+    pub not_null: bool,
+    pub default: Option<&'a ast::Expr>,
 }
 
 /// What a statement does to the labels of an enum type.
@@ -585,6 +619,26 @@ pub struct DropSchema<'a> {
     pub name: &'a str,
 }
 
+/// A function that a user defines, which `CREATE [OR REPLACE] FUNCTION`
+/// creates or replaces. The engine does not store functions: a catalog that
+/// stores none refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateFunction<'a> {
+    pub or_replace: bool,
+    pub name: &'a ast::QualifiedName,
+    pub argument_count: usize,
+    /// The text of the statement in the frontend's syntax.
+    pub sql: &'a str,
+}
+
+/// The functions that `DROP FUNCTION` names. A catalog that stores no
+/// functions refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct DropFunction<'a> {
+    pub if_exists: bool,
+    pub functions: &'a [ast::FunctionSignature],
+}
+
 /// A statement about roles, ownership, privileges or row-level security.
 /// The engine stores none of these; the dialect's catalog does all of the
 /// work in [`Catalog::emit_access`].
@@ -601,6 +655,14 @@ pub enum AccessStatement<'a> {
     Grant {
         revoke: bool,
         relations: &'a [RelationName],
+        privileges: &'a [GrantedPrivilege],
+        grantees: &'a [Grantee],
+    },
+    /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
+    /// `revoke` is set. The schemas are namespaces of the main database.
+    GrantSchemas {
+        revoke: bool,
+        schemas: &'a [NamespaceId],
         privileges: &'a [Privilege],
         grantees: &'a [Grantee],
     },
@@ -661,6 +723,9 @@ impl AccessStatement<'_> {
             Self::Grant { revoke, .. } => {
                 format!("{} is not supported", grant_or_revoke(*revoke))
             }
+            Self::GrantSchemas { revoke, .. } => {
+                format!("{} on schemas is not supported", grant_or_revoke(*revoke))
+            }
             Self::SetRowSecurity { .. } | Self::CreatePolicy { .. } | Self::DropPolicy { .. } => {
                 "row-level security is not supported".to_string()
             }
@@ -688,6 +753,17 @@ fn grant_or_revoke(revoke: bool) -> &'static str {
 pub struct RelationName {
     pub namespace: NamespaceId,
     pub name: String,
+}
+
+/// A privilege that a `GRANT` gives on relations or a `REVOKE` takes away,
+/// as PostgreSQL's `AccessPriv` has it: on the columns `columns` of each
+/// relation, or on the whole of each relation when there are none. The
+/// column names are normalized. The dialect checks that each relation has
+/// the columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedPrivilege {
+    pub privilege: Privilege,
+    pub columns: Vec<String>,
 }
 
 /// What a statement's bytecode did to the dialect's tables. The dialect

@@ -430,7 +430,7 @@ impl Statement {
         let mut stmt = self.inner.lock().unwrap();
         match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
-                let mut values = Vec::new();
+                let mut values = smallvec::SmallVec::new();
                 if read_row {
                     stmt.row_values(|value| values.push(value))?;
                 }

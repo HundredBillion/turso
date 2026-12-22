@@ -3936,12 +3936,12 @@ fn limbo_err_code(err: &LimboError) -> i32 {
     match err {
         LimboError::Corrupt(..) => SQLITE_CORRUPT,
         LimboError::NotADB => SQLITE_NOTADB,
-        // A Raise is a constraint error that carries its own conflict
-        // resolution, and SQLite reports it as SQLITE_CONSTRAINT.
+        // A Raise is a RAISE(ABORT | FAIL | ROLLBACK) error, and SQLite
+        // reports it as SQLITE_CONSTRAINT.
         LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,
         err if err.is_constraint_failure() => SQLITE_CONSTRAINT,
         LimboError::DatatypeMismatch => SQLITE_MISMATCH,
-        LimboError::DatabaseFull | LimboError::SequenceExhausted { .. } => SQLITE_FULL,
+        LimboError::DatabaseFull | LimboError::SequenceExhausted(_) => SQLITE_FULL,
         LimboError::TableLocked => SQLITE_LOCKED,
         LimboError::ReadOnly => SQLITE_READONLY,
         LimboError::Busy | LimboError::WriteWriteConflict => SQLITE_BUSY,

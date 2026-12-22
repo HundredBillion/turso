@@ -14,8 +14,8 @@ use crate::numeric::decimal::{
     numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash,
 };
 use crate::numeric::Numeric;
+use crate::types::array_text::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::types::AsValueRef;
-use crate::vdbe::array::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 
@@ -48,7 +48,7 @@ pub struct OrderingDef {
     pub hash: fn(ValueRef, &mut dyn Hasher),
 }
 
-pub type OperandComparison = fn(ValueRef, ValueRef) -> crate::Result<Ordering>;
+type OperandComparison = fn(ValueRef, ValueRef) -> crate::Result<Ordering>;
 
 static NUMERIC_DEF: OrderingDef = OrderingDef {
     name: "numeric",
@@ -117,12 +117,12 @@ impl TypeOrdering {
     }
     /// Arrays whose elements are not texts, such as `integer[]`. An array in
     /// text form is read with numbers for its elements.
-    pub const fn array() -> Self {
+    pub(crate) const fn array() -> Self {
         Self(Kind::Defined(&ARRAY_DEF))
     }
     /// Arrays whose elements are texts, such as `text[]`. An array in text
     /// form is read with texts for its elements, so `{1}` and `{1.0}` differ.
-    pub const fn text_array() -> Self {
+    pub(crate) const fn text_array() -> Self {
         Self(Kind::Defined(&TEXT_ARRAY_DEF))
     }
     /// Arrays whose type reads text itself, such as `int2vector`.
@@ -142,7 +142,7 @@ impl TypeOrdering {
     /// Whether a comparison under this order takes its operands as they are,
     /// without converting them to the affinity of the column. The labels of
     /// an enum type are texts that can look like numbers.
-    pub const fn compares_operands_unconverted(&self) -> bool {
+    pub(crate) const fn compares_operands_unconverted(&self) -> bool {
         matches!(self.0, Kind::Ranked(_))
     }
 
@@ -155,14 +155,14 @@ impl TypeOrdering {
     }
 
     /// Whether the order reads a text operand itself.
-    pub const fn reads_text_operands(&self) -> bool {
+    pub(crate) const fn reads_text_operands(&self) -> bool {
         match &self.0 {
             Kind::Defined(def) => def.reads_text_operands,
             Kind::Ranked(_) => false,
         }
     }
 
-    pub fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
+    pub(crate) fn compare(&self, left: ValueRef, right: ValueRef) -> Ordering {
         match &self.0 {
             Kind::Defined(def) => (def.compare)(left, right),
             Kind::Ranked(ranked) => ranked.compare(left, right),
@@ -173,7 +173,11 @@ impl TypeOrdering {
     /// Unlike [Self::compare], it fails when a numeric is compared with a
     /// value that is not a number, as in PostgreSQL. The other orders never
     /// fail.
-    pub fn compare_operands(&self, left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
+    pub(crate) fn compare_operands(
+        &self,
+        left: ValueRef,
+        right: ValueRef,
+    ) -> crate::Result<Ordering> {
         match &self.0 {
             Kind::Defined(OrderingDef {
                 compare_operands: Some(compare),
@@ -198,7 +202,7 @@ impl TypeOrdering {
     }
 
     /// Fails for a stored value that the type cannot read and so cannot order.
-    pub fn check_stored(&self, value: ValueRef) -> crate::Result<()> {
+    pub(crate) fn check_stored(&self, value: ValueRef) -> crate::Result<()> {
         if *self == Self::numeric() {
             numeric_check_stored(value)
         } else {
@@ -273,7 +277,12 @@ impl<'a> ArraySortKey<'a> {
             ValueRef::Numeric(_) => None,
         };
         match array {
-            Some(array) => Self::Elements(ArrayElements(array, length_first)),
+            Some(array) => match (array.leaves(), array.shape()) {
+                (Ok(leaves), Ok(shape)) => {
+                    Self::Elements(ArrayElements(array, leaves, shape, length_first))
+                }
+                _ => Self::Other(value),
+            },
             None => Self::Other(value),
         }
     }
@@ -285,9 +294,9 @@ impl Hash for ArraySortKey<'_> {
             Self::Null => 0u8.hash(state),
             Self::Elements(array) => {
                 1u8.hash(state);
-                array.0.elements.len().hash(state);
-                array.0.lower_bound.hash(state);
-                for element in &array.0.elements {
+                array.1.len().hash(state);
+                array.2.hash(state);
+                for element in &array.1 {
                     hash_sqlite_value(element.as_value_ref(), state);
                 }
             }
@@ -300,10 +309,10 @@ impl Hash for ArraySortKey<'_> {
 }
 
 /// Arrays compared as PostgreSQL's `array_cmp` does: element by element, then
-/// by length, then by lower bound. A NULL element is greater than any other
+/// by length, then by the number of dimensions, then by lower bound. A NULL element is greater than any other
 /// element and equal to another NULL. Other elements compare in SQLite's
 /// order.
-struct ArrayElements(ArrayValue, bool);
+struct ArrayElements(ArrayValue, Vec<Value>, Vec<(i32, usize)>, bool);
 
 impl PartialEq for ArrayElements {
     fn eq(&self, other: &Self) -> bool {
@@ -321,20 +330,27 @@ impl PartialOrd for ArrayElements {
 
 impl Ord for ArrayElements {
     fn cmp(&self, other: &Self) -> Ordering {
-        let by_length = if self.1 {
-            self.0.elements.len().cmp(&other.0.elements.len())
+        let by_length = if self.3 {
+            self.1.len().cmp(&other.1.len())
         } else {
             Ordering::Equal
         };
         by_length
             .then_with(|| {
-                self.0
-                    .elements
+                self.1
                     .iter()
                     .map(null_last_key)
-                    .cmp(other.0.elements.iter().map(null_last_key))
+                    .cmp(other.1.iter().map(null_last_key))
             })
-            .then(self.0.lower_bound.cmp(&other.0.lower_bound))
+            .then(self.0.dimensions.cmp(&other.0.dimensions))
+            .then_with(|| {
+                let lengths =
+                    |key: &Self| key.2.iter().map(|(_, length)| *length).collect::<Vec<_>>();
+                let bounds = |key: &Self| key.2.iter().map(|(lower, _)| *lower).collect::<Vec<_>>();
+                lengths(self)
+                    .cmp(&lengths(other))
+                    .then_with(|| bounds(self).cmp(&bounds(other)))
+            })
     }
 }
 
@@ -430,6 +446,7 @@ mod tests {
 
     fn array_with_bound(lower_bound: i32, elements: &[i64]) -> Value {
         ArrayValue {
+            dimensions: 1,
             lower_bound,
             elements: elements.iter().map(|element| int(*element)).collect(),
         }

@@ -1,9 +1,12 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
-use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
+use turso_pg_typing::resolve::Catalog as ResolverCatalog;
+use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
 use crate::catalog::TypingMode;
+use crate::function_resolution::resolve_error;
+use crate::resolve::PgCatalog;
 
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
 /// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
@@ -14,22 +17,27 @@ use crate::catalog::TypingMode;
 /// is the exception: it gets its type from where it is used. The typer types
 /// neither, so a subexpression that it types has the type that PostgreSQL
 /// gives it in any place.
+///
+/// An expression that PostgreSQL rejects fails with the error of PostgreSQL in
+/// both modes.
 pub(crate) fn type_expr(
     expr: &mut ast::Expr,
     context: &dyn ast::TypingContext,
     typing: TypingMode,
+    catalog: &dyn Catalog,
 ) -> Result<()> {
-    match turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
+    match turso_pg_typing::type_expr(expr, catalog, context) {
         Ok((typed, _)) => {
             *expr = typed;
             return Ok(());
         }
-        Err(reason) if typing == TypingMode::Strict => {
+        Err(Error::Rejected(error)) => return Err(resolve_error(&error)),
+        Err(Error::Unsupported(reason)) if typing == TypingMode::Strict => {
             return Err(crate::error::not_supported(format_args!(
                 "an expression that the PostgreSQL typer can't type ({reason:?})"
             )));
         }
-        Err(_) => {}
+        Err(Error::Unsupported(_)) => {}
     }
     // FIXME(pg-catalog): the parts that the typer can't type fall back to the
     // hand-written rules (read_literal_operands, check_custom_types,
@@ -38,35 +46,27 @@ pub(crate) fn type_expr(
     walk_expr_mut(expr, &mut |node| {
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.
-        match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
+        match turso_pg_typing::type_expr(node, catalog, context) {
             Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }
+            Err(Error::Rejected(error)) => Err(resolve_error(&error)),
             _ => Ok(WalkControl::Continue),
         }
     })?;
     Ok(())
 }
 
-/// The type that a column declared as `name` has: the built-in type that
-/// tursopg registers under that name.
-pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
-    let oid = RegisteredNames.type_oid(name)?;
-    Some(ast::DialectType {
-        id: ast::TypeId(oid),
-        modifier: ast::TypeMod::NONE,
-    })
-}
-
 /// The PostgreSQL catalog, where a type name is found as tursopg registers
 /// it. The translator writes the names of the registered types, such as
 /// bigint, not the pg_type names, such as int8.
-struct RegisteredNames;
+#[derive(Debug, Default)]
+pub(crate) struct RegisteredNames;
 
 impl Catalog for RegisteredNames {
     fn type_oid(&self, name: &str) -> Option<u32> {
-        let oid = crate::catalog::registered_type_oid(&name.to_lowercase())?;
+        let oid = crate::catalog::builtin_type_oid(&name.to_lowercase())?;
         Some(u32::try_from(oid).expect("a built-in type oid fits in 32 bits"))
     }
 
@@ -90,3 +90,6 @@ impl Catalog for RegisteredNames {
         Builtins.comparison(operator)
     }
 }
+
+#[turso_macros::delegate(to = PgCatalog)]
+impl ResolverCatalog for RegisteredNames {}

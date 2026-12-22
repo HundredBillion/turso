@@ -1,6 +1,6 @@
 //! How the translator reads the name of a type.
 
-use super::{check_array_dimensions, PostgreSQLTranslator};
+use super::{check_array_dimensions, type_name_integer_typmods, PostgreSQLTranslator};
 use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
 };
@@ -21,9 +21,16 @@ pub enum TypeResolution {
     CastTarget { dimensions: usize },
 }
 
+/// A generated array has its own catalog name. The engine stores its
+/// element key and array dimensions separately.
+pub enum ResolvedTypeName {
+    Scalar(String),
+    Array(String),
+}
+
 /// Gives the key of the user type that `schema.name` means, or None.
 type TypeResolver =
-    Box<dyn Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>>;
+    Box<dyn Fn(Option<&str>, &str, TypeResolution) -> Result<Option<ResolvedTypeName>, ParseError>>;
 
 /// What the translator keeps to name the types of a statement by key.
 #[derive(Default)]
@@ -59,7 +66,7 @@ impl PostgreSQLTranslator {
     /// Replaces the name of each user type by the key that `resolve` gives.
     pub fn with_type_resolver(
         mut self,
-        resolve: impl Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>
+        resolve: impl Fn(Option<&str>, &str, TypeResolution) -> Result<Option<ResolvedTypeName>, ParseError>
             + 'static,
     ) -> Self {
         self.type_naming.resolver = Some(Box::new(resolve));
@@ -72,7 +79,7 @@ impl PostgreSQLTranslator {
         self
     }
 
-    /// The byte offsets of the replaced names with their keys, last first.
+    /// SQL replacements for type names at byte offsets, last first.
     pub fn type_name_splices(&self) -> Vec<(usize, String)> {
         last_first(&self.type_naming.splices)
     }
@@ -96,9 +103,19 @@ impl PostgreSQLTranslator {
         resolution: TypeResolution,
     ) -> Result<WrittenType, ParseError> {
         let location = usize::try_from(type_name.location).ok();
-        let dimensions = type_name.array_bounds.len();
+        let mut dimensions = type_name.array_bounds.len();
         let base = match self.resolve(&type_name.names, location, resolution)? {
-            Some(key) => key,
+            Some(ResolvedTypeName::Scalar(key)) => key,
+            Some(ResolvedTypeName::Array(key)) => {
+                if dimensions != 0 {
+                    return Err(ParseError::sqlstate(
+                        turso_pg_catalog::errcodes::ERRCODE_UNDEFINED_OBJECT,
+                        "an array type has no array type".to_string(),
+                    ));
+                }
+                dimensions = 1;
+                key
+            }
             None => {
                 let name = object_name(&type_name.names, is_default_schema, "type")?;
                 let name = self.whole_key(name, location);
@@ -107,10 +124,15 @@ impl PostgreSQLTranslator {
                 name
             }
         };
-        Ok(WrittenType {
+        let written = WrittenType {
             base,
             dimensions: dimensions as u32,
-        })
+        };
+        if !type_name.typmods.is_empty() {
+            let modifiers = type_name_integer_typmods(type_name)?;
+            self.check_type_modifiers(&written.sql_name(), &modifiers)?;
+        }
+        Ok(written)
     }
 
     pub(super) fn column_type_name(
@@ -138,7 +160,11 @@ impl PostgreSQLTranslator {
         resolution: TypeResolution,
     ) -> Result<String, ParseError> {
         match self.resolve(names, location, resolution)? {
-            Some(key) => Ok(key),
+            Some(ResolvedTypeName::Scalar(key)) => Ok(key),
+            Some(ResolvedTypeName::Array(_)) => Err(ParseError::sqlstate(
+                turso_pg_catalog::errcodes::ERRCODE_WRONG_OBJECT_TYPE,
+                "an array type is not an enum".to_string(),
+            )),
             None => {
                 let name = object_name(names, is_default_schema, "type")?;
                 Ok(self.whole_key(name, location))
@@ -151,7 +177,7 @@ impl PostgreSQLTranslator {
         names: &[pg_query::protobuf::Node],
         location: Option<usize>,
         resolution: TypeResolution,
-    ) -> Result<Option<String>, ParseError> {
+    ) -> Result<Option<ResolvedTypeName>, ParseError> {
         let Some(resolver) = &self.type_naming.resolver else {
             return Ok(None);
         };
@@ -170,10 +196,11 @@ impl PostgreSQLTranslator {
         }
         let key = resolver(schema, name, resolution)?;
         if let (Some(key), Some(location)) = (&key, location) {
-            self.type_naming
-                .splices
-                .borrow_mut()
-                .insert(location, key.clone());
+            let sql = match key {
+                ResolvedTypeName::Scalar(key) => crate::quote_identifier(key),
+                ResolvedTypeName::Array(key) => format!("{}[]", crate::quote_identifier(key)),
+            };
+            self.type_naming.splices.borrow_mut().insert(location, sql);
         }
         Ok(key)
     }
@@ -209,10 +236,9 @@ fn last_first(offsets: &RefCell<BTreeMap<usize, String>>) -> Vec<(usize, String)
 
 /// Whether a CAST to `written` may write a type modifier.
 pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
-    written.dimensions == 0
-        && ["varchar", "bpchar", "numeric"]
-            .iter()
-            .any(|takes| written.base.eq_ignore_ascii_case(takes))
+    ["varchar", "bpchar", "numeric"]
+        .iter()
+        .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
 /// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
@@ -227,8 +253,8 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         // The dialect applies the casts to these types, and tells them apart
         // by their PostgreSQL names. An array keeps the SQLite name of its
         // element type, which is the name core's arrays know.
-        ("REAL" | "FLOAT4", false) => "float4",
-        ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
+        ("REAL" | "FLOAT4", _) => "float4",
+        ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
         ("TEXT", false) => "text",
         ("UUID", _) => "uuid",
         ("MACADDR", false) => "macaddr",
@@ -242,7 +268,6 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -264,13 +289,14 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
         ("TEXT", _) => "TEXT",
-        ("BYTEA", false) => "bytea",
-        ("BYTEA" | "BLOB", _) => "BLOB",
+        ("BYTEA", _) => "bytea",
+        ("BLOB", _) => "BLOB",
         _ => pg_type,
     };
 
     check_array_dimensions(written.dimensions)?;
     Ok(ast::Type {
+        namespace: None,
         name: name.to_string(),
         size: None,
         array_dimensions: written.dimensions,
@@ -328,11 +354,13 @@ mod tests {
         schema: Option<&str>,
         name: &str,
         resolution: TypeResolution,
-    ) -> Result<Option<String>, ParseError> {
+    ) -> Result<Option<ResolvedTypeName>, ParseError> {
         Ok(match (schema, name) {
-            (None | Some("s"), "color") => Some("__turso_ns2_color".to_string()),
+            (None | Some("s"), "color") => {
+                Some(ResolvedTypeName::Scalar("__turso_ns2_color".to_string()))
+            }
             (Some("s"), LONG_NAME) if resolution == TypeResolution::Created => {
-                Some(format!("__turso_ns2_{LONG_NAME}"))
+                Some(ResolvedTypeName::Scalar(format!("__turso_ns2_{LONG_NAME}")))
             }
             _ => None,
         })

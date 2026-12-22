@@ -22,7 +22,7 @@ fn test_pg_object_catalog_column_counts(db: TempDatabase) {
         ("pg_conversion", 8),
         ("pg_range", 7),
         ("pg_event_trigger", 7),
-        ("pg_subscription", 17),
+        ("pg_subscription", 18),
         ("pg_largeobject_metadata", 3),
         ("pg_amop", 9),
         ("pg_amproc", 6),
@@ -91,7 +91,7 @@ fn test_physical_catalog_boolean_metadata(db: TempDatabase) {
              WHERE c.relname IN ('indexed', 'plain') ORDER BY c.relname",
         )
         .unwrap();
-    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("BOOLEAN"));
+    assert_eq!(booleans.get_column_decltype(1).as_deref(), Some("bool"));
     assert_eq!(
         booleans.run_collect_rows().unwrap(),
         vec![
@@ -193,7 +193,8 @@ fn test_pg_settings_omits_unsupported_restrictions(db: TempDatabase) {
 
 /// The DDL that `pg_get_tabledef` reports names tables as a user writes
 /// them, not by the names their schema rows store them under, so the DDL
-/// can be run again.
+/// can be run again. The DDL names each foreign key, because the name that
+/// CREATE TABLE chose depends on the schema at that time.
 #[turso_macros::test(mvcc)]
 fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -221,12 +222,12 @@ fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
             vec![
                 "app".to_string(),
                 "U".to_string(),
-                "CREATE TABLE \"U\"(a int REFERENCES public.\"T\"(x))".to_string()
+                "CREATE TABLE \"U\"(a int CONSTRAINT \"U_a_fkey\" REFERENCES public.\"T\"(x))".to_string()
             ],
             vec![
                 "public".to_string(),
                 "T".to_string(),
-                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))".to_string()
+                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int CONSTRAINT \"T_y_fkey\" REFERENCES \"T\"(x))".to_string()
             ],
         ]
     );
@@ -345,7 +346,7 @@ fn catalogs_report_the_same_objects_after_open_and_after_the_schema_is_read_agai
     assert_eq!(after_open, after_reading_again);
 }
 
-/// Every user table needs a row in the classes table. A file where one is
+/// Every user table needs a row in the stored table of pg_class. A file where one is
 /// missing is corrupt: open must fail, and so must a reload.
 #[test]
 fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_read_again() {
@@ -353,14 +354,12 @@ fn a_table_without_a_class_row_fails_the_load_at_open_and_when_the_schema_is_rea
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE docs (id int)").unwrap();
     conn.inner()
-        .prepare_engine_schema_statement(
-            "DELETE FROM __turso_internal_classes WHERE relname = 'docs'",
-        )
+        .prepare_engine_schema_statement("DELETE FROM pg_class WHERE relname = 'docs'")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
     let expected = format!(
-        "relation \"docs\" of namespace {} has no row in __turso_internal_classes",
+        "relation \"docs\" of namespace {} has no row in pg_class",
         public_namespace(&conn)
     );
 
@@ -486,6 +485,7 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
             conn.execute("CREATE TABLE app.docs (id int PRIMARY KEY)")
                 .unwrap();
             conn.execute("ALTER TABLE app.docs OWNER TO alice").unwrap();
+            conn.execute("GRANT USAGE ON SCHEMA app TO alice").unwrap();
             if matches!(stored_as, StoredAs::MvccCheckpointed) {
                 conn.inner()
                     .execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -540,7 +540,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
         // itself is built with NULLs first, as that version built it.
         conn.inner()
             .prepare_engine_schema_statement(
-                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)' WHERE name = '__turso_ns1_i'",
+                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a)' WHERE name = '__turso_ns2200_i'",
             )
             .unwrap()
             .run_ignore_rows()
@@ -552,7 +552,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     let rows = conn
         .inner()
         .prepare_engine_schema_statement(
-            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns1_i'",
+            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns2200_i'",
         )
         .unwrap()
         .run_collect_rows()
@@ -560,7 +560,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     assert_eq!(
         rows,
         vec![vec![Value::build_text(
-            "CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)"
+            "CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a)"
         )]]
     );
 
@@ -618,4 +618,27 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
             vec![Value::Null],
         ]
     );
+}
+
+/// The engine accepts the SQL that the generator writes for the stored table
+/// of every catalog: each column type is one that the engine knows, and an
+/// array column is one that a STRICT table can have. The tables are created
+/// under other names, because a catalog that has no stored table yet has a
+/// virtual table with its name.
+#[test]
+fn the_engine_creates_the_stored_table_of_every_catalog() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for catalog in &turso_pg_catalog::BUILTIN_CATALOGS {
+        let create_table = format!("CREATE TABLE {}(", catalog.name);
+        let columns = catalog
+            .create_sql
+            .strip_prefix(&create_table)
+            .unwrap_or_else(|| panic!("the SQL of {} creates it", catalog.name));
+        let sql = format!("CREATE TABLE stored_{}({columns}", catalog.name);
+        conn.inner()
+            .prepare_engine_schema_statement(&sql)
+            .and_then(|mut statement| statement.run_ignore_rows())
+            .unwrap_or_else(|error| panic!("{}: {error}", catalog.name));
+    }
 }
