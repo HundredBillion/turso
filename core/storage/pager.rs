@@ -15,7 +15,7 @@ use crate::storage::{
     sqlite3_ondisk::{
         self, parse_wal_frame_header, DatabaseHeader, OverflowCell, PageSize, PageType,
         CELL_PTR_SIZE_BYTES, INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
-        MINIMUM_CELL_SIZE,
+        LEFT_CHILD_PTR_SIZE_BYTES, MINIMUM_CELL_SIZE,
     },
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
@@ -24,7 +24,7 @@ use crate::sync::atomic::{
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
-use crate::types::IOResultOr;
+use crate::types::{read_short_varint, IOResultOr};
 use crate::types::{IOCompletions, WalState};
 use crate::util::IOExt as _;
 use crate::{
@@ -261,6 +261,63 @@ mod page_inner {
     }
 }
 
+/// The cells of an index page, without the values of the page header that are the same for each
+/// cell. It is valid as long as the page is alive and does not change.
+pub(super) struct IndexCells {
+    page: &'static [u8],
+    /// The offset of the cell pointer array.
+    cell_pointers: usize,
+    /// The size of the pointer to the left child page at the start of each cell.
+    child_pointer_size: usize,
+    /// The size of the largest payload that has no overflow pages.
+    max_local: usize,
+}
+
+impl IndexCells {
+    /// The payload of the cell `cell_idx`. `None` for a cell with overflow pages and for a
+    /// corrupt cell: [`PageInner::cell_read_payload_ptr`] reads the first and reports the second.
+    #[inline(always)]
+    pub(super) fn payload_without_overflow(&self, cell_idx: usize) -> Option<&'static [u8]> {
+        let cell_pointer = self.cell_pointers + cell_idx * CELL_PTR_SIZE_BYTES;
+        payload_without_overflow(
+            self.page,
+            cell_pointer,
+            self.child_pointer_size,
+            false,
+            self.max_local,
+        )
+        .map(|(payload, _)| payload)
+    }
+}
+
+/// The payload of a cell without overflow pages, and its offset in `page`. `cell_pointer` is the
+/// offset of the pointer to the cell. A cell starts with a child pointer of `child_pointer_size`
+/// bytes and the size of the payload, and then with a rowid if `has_rowid` is true.
+///
+/// Returns `None` if the payload has more than `max_local` bytes or its size needs more than two
+/// bytes, and for a corrupt cell.
+#[inline(always)]
+fn payload_without_overflow(
+    page: &[u8],
+    cell_pointer: usize,
+    child_pointer_size: usize,
+    has_rowid: bool,
+    max_local: usize,
+) -> Option<(&[u8], usize)> {
+    let cell = u16::from_be_bytes(*page.get(cell_pointer..)?.first_chunk()?) as usize;
+    let size_start = cell + child_pointer_size;
+    let (size, varint_len) = read_short_varint(page.get(size_start..)?)?;
+    let size = size as usize;
+    if size > max_local {
+        return None;
+    }
+    let mut start = size_start + varint_len;
+    if has_rowid {
+        start += read_varint_len(page.get(start..)?).ok()?;
+    }
+    Some((page.get(start..start + size)?, start))
+}
+
 impl PageInner {
     /// Removes the overflow cells and frees their list. Without this, a page
     /// in the cache keeps the capacity of the list after a balance, and most
@@ -294,7 +351,6 @@ impl PageInner {
     /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[self.offset() + pos] = value;
     }
@@ -302,19 +358,13 @@ impl PageInner {
     /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_u16_no_offset(self.offset() + pos, value);
     }
 
     /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        let offset = self.offset();
-        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_u32_no_offset(self.offset() + pos, value);
     }
 
     #[inline]
@@ -325,31 +375,39 @@ impl PageInner {
     /// Read a u16 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub fn read_u16_no_offset(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
-        u16::from_be_bytes([buf[pos], buf[pos + 1]])
+        // One slice, and so one bounds check and one load.
+        let bytes = &self.as_ptr()[pos..pos + 2];
+        u16::from_be_bytes([bytes[0], bytes[1]])
     }
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
     pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
-        let buf = self.as_ptr();
-        u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+        let bytes = &self.as_ptr()[pos..pos + 4];
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
     }
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
     pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+        self.write_array_no_offset(pos, value.to_be_bytes());
+    }
+
+    /// Write `bytes` at the given absolute offset (no db header offset).
+    // An insert writes four fields of a page. The compiler does not inline the index with a range,
+    // but it inlines `get_mut`.
+    #[inline(always)]
+    fn write_array_no_offset<const N: usize>(&self, pos: usize, bytes: [u8; N]) {
+        let Some(field) = self.as_ptr().get_mut(pos..pos + N) else {
+            panic!("a write of {N} bytes at offset {pos} is not in the page");
+        };
+        field.copy_from_slice(&bytes);
     }
 
     pub(super) fn write_page_type(&self, value: u8) {
@@ -571,7 +629,7 @@ impl PageInner {
 
     /// Optimistic decoder: returns the bytes and index of a cell payload if it is entirely on the page.
     ///
-    /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
+    /// Returns `None` for interior pages, and in the cases of [payload_without_overflow].
     #[inline(always)]
     pub(super) fn decode_leaf_cell_without_overflow(
         &self,
@@ -586,25 +644,12 @@ impl PageInner {
             return None;
         }
         let cell_pointer = header + LEAF_PAGE_HEADER_SIZE_BYTES + cell_index * CELL_PTR_SIZE_BYTES;
-        let cell_offset = u16::from_be_bytes(
-            buf.get(cell_pointer..cell_pointer + CELL_PTR_SIZE_BYTES)?
-                .try_into()
-                .ok()?,
-        ) as usize;
-        let (size, len) = read_varint(buf.get(cell_offset..)?).ok()?;
-        let mut start = cell_offset + len;
-        if is_table {
-            start += read_varint_len(buf.get(start..)?).ok()?;
-        }
         let max_local = if is_table {
             limits.max_local_table
         } else {
             limits.max_local_index
         };
-        if size > max_local as u64 {
-            return None;
-        }
-        let payload = buf.get(start..start + size as usize)?;
+        let (payload, start) = payload_without_overflow(buf, cell_pointer, 0, is_table, max_local)?;
         // SAFETY: valid as long as page is alive
         Some((
             unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) },
@@ -657,6 +702,27 @@ impl PageInner {
     ) -> crate::Result<(&'static [u8], u64, Option<u32>)> {
         let (payload, _, payload_size, first_overflow) = self.cell_read_payload_at(idx, limits)?;
         Ok((payload, payload_size, first_overflow))
+    }
+
+    /// The cells of this index page, for a binary search.
+    #[inline(always)]
+    pub(super) fn index_cells(&self, limits: &PayloadLimits) -> crate::Result<IndexCells> {
+        let child_pointer_size = match self.page_type()? {
+            PageType::IndexInterior => LEFT_CHILD_PTR_SIZE_BYTES,
+            PageType::IndexLeaf => 0,
+            page_type => {
+                return Err(LimboError::Corrupt(format!(
+                    "expected an index page, got {page_type:?}"
+                )))
+            }
+        };
+        Ok(IndexCells {
+            // SAFETY: valid as long as page is alive
+            page: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(self.as_ptr()) },
+            cell_pointers: self.offset() + self.header_size(),
+            child_pointer_size,
+            max_local: limits.max_local_index,
+        })
     }
 
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
@@ -812,7 +878,14 @@ impl PageInner {
     ) -> crate::Result<(usize, usize, Option<u32>)> {
         turso_assert_less_than!(idx, cell_count);
         let start = self.cell_get_raw_start_offset(idx);
-        self.cell_get_raw_region_at(start, usable_size, max_local, min_local, page_type)
+        Self::cell_raw_region(
+            self.as_ptr(),
+            start,
+            usable_size,
+            max_local,
+            min_local,
+            page_type,
+        )
     }
 
     /// The region of the cell whose cell pointer holds `start`, as
@@ -821,94 +894,99 @@ impl PageInner {
     /// each pointer itself: [Self::cell_get_raw_start_offset] reads the page
     /// type for each cell to find the array.
     #[inline(always)]
-    pub(super) fn cell_get_raw_region_at(
-        &self,
+    pub(super) fn cell_raw_region(
+        buf: &[u8],
         start: usize,
         usable_size: usize,
         max_local: usize,
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
-        let mut overflows = false;
-        let len = match page_type {
-            PageType::IndexInterior => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    4 + local_size + n_payload
-                } else {
-                    4 + len_payload as usize + n_payload
-                }
+        let len = buf
+            .get(start..)
+            .and_then(|cell| Self::size_of_usual_cell(cell, max_local, page_type))
+            .filter(|len| start + len <= buf.len());
+        match len {
+            Some(len) => Ok((start, len, None)),
+            None => {
+                Self::unusual_cell_region(buf, start, usable_size, max_local, min_local, page_type)
             }
-            PageType::TableInterior => {
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + 4..))?;
-                4 + n_rowid
-            }
+        }
+    }
+
+    /// The size of the cell at the start of `cell`. `None` for a cell with
+    /// overflow pages, with a payload of 16 KiB or more, or with a corrupt
+    /// size. [Self::unusual_cell_region] has the rules for these cells.
+    #[inline(always)]
+    fn size_of_usual_cell(cell: &[u8], max_local: usize, page_type: PageType) -> Option<usize> {
+        // The sizes of the payload and of the varint before it.
+        let local_payload = |bytes: &[u8]| {
+            let (size, varint_len) = read_short_varint(bytes)?;
+            (size as usize <= max_local).then_some((size as usize, varint_len))
+        };
+        let size = match page_type {
             PageType::IndexLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload
-                } else {
-                    let mut size = len_payload as usize + n_payload;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + payload
+            }
+            PageType::IndexInterior => {
+                let (payload, varint_len) = local_payload(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?)?;
+                LEFT_CHILD_PTR_SIZE_BYTES + varint_len + payload
             }
             PageType::TableLeaf => {
-                let (len_payload, n_payload) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start..))?;
-                let (_, n_rowid) =
-                    read_varint(crate::slice_in_bounds_or_corrupt!(buf, start + n_payload..))?;
-                if let Some(local_size) = sqlite3_ondisk::payload_overflows(
-                    len_payload as usize,
-                    max_local,
-                    min_local,
-                    usable_size,
-                ) {
-                    overflows = true;
-                    local_size + n_payload + n_rowid
-                } else {
-                    let mut size = len_payload as usize + n_payload + n_rowid;
-                    if size < MINIMUM_CELL_SIZE {
-                        size = MINIMUM_CELL_SIZE;
-                    }
-                    size
-                }
+                let (payload, varint_len) = local_payload(cell)?;
+                varint_len + read_varint_len(cell.get(varint_len..)?).ok()? + payload
+            }
+            PageType::TableInterior => {
+                LEFT_CHILD_PTR_SIZE_BYTES
+                    + read_varint_len(cell.get(LEFT_CHILD_PTR_SIZE_BYTES..)?).ok()?
             }
         };
+        Some(size.max(MINIMUM_CELL_SIZE))
+    }
+
+    /// [Self::cell_raw_region] of a cell for which [Self::size_of_usual_cell]
+    /// has no size.
+    #[cold]
+    #[inline(never)]
+    fn unusual_cell_region(
+        buf: &[u8],
+        start: usize,
+        usable_size: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let mut end = start;
+        if matches!(page_type, PageType::IndexInterior | PageType::TableInterior) {
+            end += LEFT_CHILD_PTR_SIZE_BYTES;
+        }
+        // An interior cell of a table has a rowid here and no payload.
+        let (payload_size, varint_len) =
+            read_varint(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        end += varint_len;
+        if page_type == PageType::TableLeaf {
+            end += read_varint_len(crate::slice_in_bounds_or_corrupt!(buf, end..))?;
+        }
+        let mut overflows = false;
+        if page_type != PageType::TableInterior {
+            let payload_size = payload_size as usize;
+            let local_size =
+                sqlite3_ondisk::payload_overflows(payload_size, max_local, min_local, usable_size);
+            overflows = local_size.is_some();
+            end += local_size.unwrap_or(payload_size);
+        }
+        end = end.max(start + MINIMUM_CELL_SIZE);
         crate::assert_or_bail_corrupt!(
-            start + len <= buf.len(),
+            end <= buf.len(),
             "cell region {}..{} out of bounds for page size {}",
             start,
-            start + len,
+            end,
             buf.len()
         );
-        let first_overflow_page = if overflows {
-            let at = start + len - 4;
-            Some(u32::from_be_bytes(
-                buf[at..at + 4].try_into().expect("four bytes"),
-            ))
-        } else {
-            None
-        };
-        Ok((start, len, first_overflow_page))
+        let first_overflow_page = overflows
+            .then(|| u32::from_be_bytes(buf[end - 4..end].try_into().expect("four bytes")));
+        Ok((start, end - start, first_overflow_page))
     }
 
     #[inline(always)]
@@ -1542,7 +1620,7 @@ enum HeaderRefState {
     Start,
     CreateHeader {
         page: PageRef,
-        completion: Option<Completion>,
+        completion: Completion,
     },
 }
 
@@ -1809,8 +1887,9 @@ pub struct Pager {
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
     /// instead of issuing a duplicate disk read. Only a read that yields for a
-    /// spill adds an entry, so the map of most pagers never allocates.
-    pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
+    /// spill adds an entry, so the map is None until the first entry, and
+    /// most pagers keep no room for it.
+    pending_reads: RwLock<Option<Box<rustc_hash::FxHashMap<i64, PendingRead>>>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
     /// lock, so a reader that sees false can skip the lock: every page read
@@ -1844,8 +1923,9 @@ pub struct Pager {
     /// represent case where value is not set.
     schema_cookie: AtomicU64,
     free_page_state: RwLock<FreePageState>,
-    /// State machine for async cache spilling.
-    spill_state: RwLock<SpillState>,
+    /// State machine for async cache spilling. None while no spill runs, the
+    /// state [SpillState::Idle], so that most pagers keep no room for it.
+    spill_state: RwLock<Option<Box<SpillState>>>,
     /// State machine for async cacheflush operation.
     cacheflush_state: RwLock<CacheFlushState>,
     /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
@@ -2089,7 +2169,7 @@ impl Pager {
             wal,
             page_cache: Arc::new(RwLock::new(page_cache)),
             io,
-            pending_reads: RwLock::new(rustc_hash::FxHashMap::default()),
+            pending_reads: RwLock::new(None),
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
@@ -2115,7 +2195,7 @@ impl Pager {
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
             free_page_state: RwLock::new(FreePageState::Start),
-            spill_state: RwLock::new(SpillState::Idle),
+            spill_state: RwLock::new(None),
             cacheflush_state: RwLock::new(CacheFlushState::default()),
             allocate_page_state: RwLock::new(AllocatePageState::Start),
             max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
@@ -2144,6 +2224,12 @@ impl Pager {
     #[cfg(feature = "test_helper")]
     pub fn record_pool_capacities(&self) -> Vec<usize> {
         self.cursors.record_pool_capacities()
+    }
+
+    /// The number of b-tree cursors that are open on this pager.
+    #[cfg(feature = "test_helper")]
+    pub fn open_cursor_count(&self) -> usize {
+        self.cursors.open_cursor_count()
     }
 
     /// Get the sync type setting.
@@ -2177,44 +2263,43 @@ impl Pager {
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
     fn read_header_page(&self) -> IOResultOr<PageRef> {
-        loop {
-            let state = self.header_ref_state.read().clone();
-            tracing::trace!("read_header_page - {:?}", state);
-            match state {
-                HeaderRefState::Start => {
-                    // If db is not initialized, return the in-memory page
-                    if let Some(page1) = self.shared.initial_page_1() {
-                        return Ok(IOResult::Done(page1));
-                    }
+        let state = self.header_ref_state.read().clone();
+        tracing::trace!("read_header_page - {:?}", state);
+        match state {
+            HeaderRefState::Start => {
+                // If db is not initialized, return the in-memory page
+                if let Some(page1) = self.shared.initial_page_1() {
+                    return Ok(IOResult::Done(page1));
+                }
 
-                    // On spill `return_if_io!` propagates IO up unchanged so
-                    // re-entry resumes here via the pager's `pending_reads`
-                    // memoization (no duplicate disk read).
-                    let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
-                    *self.header_ref_state.write() = HeaderRefState::CreateHeader {
-                        page,
-                        completion: c.clone(),
-                    };
-                    if let Some(c) = c {
-                        io_yield_one!(c);
-                    }
-                }
-                HeaderRefState::CreateHeader { page, completion } => {
-                    // Check if the read failed (e.g., due to checksum/decryption error)
-                    if let Some(ref c) = completion {
-                        if let Some(err) = c.get_error() {
-                            *self.header_ref_state.write() = HeaderRefState::Start;
-                            return Err(err.into());
-                        }
-                    }
+                // On spill `return_if_io!` propagates IO up unchanged so
+                // re-entry resumes here via the pager's `pending_reads`
+                // memoization (no duplicate disk read).
+                let (page, c) = return_if_io!(self.read_page(DatabaseHeader::PAGE_ID as i64));
+                // Each statement reads the header, and page 1 usually is in the cache.
+                let Some(c) = c else {
                     turso_assert!(page.is_loaded(), "page should be loaded");
-                    turso_assert!(
-                        page.get().id() == DatabaseHeader::PAGE_ID,
-                        "incorrect header page id"
-                    );
-                    *self.header_ref_state.write() = HeaderRefState::Start;
                     return Ok(IOResult::Done(page));
+                };
+                *self.header_ref_state.write() = HeaderRefState::CreateHeader {
+                    page,
+                    completion: c.clone(),
+                };
+                io_yield_one!(c);
+            }
+            HeaderRefState::CreateHeader { page, completion } => {
+                // Check if the read failed (e.g., due to checksum/decryption error)
+                if let Some(err) = completion.get_error() {
+                    *self.header_ref_state.write() = HeaderRefState::Start;
+                    return Err(err.into());
                 }
+                turso_assert!(page.is_loaded(), "page should be loaded");
+                turso_assert!(
+                    page.get().id() == DatabaseHeader::PAGE_ID,
+                    "incorrect header page id"
+                );
+                *self.header_ref_state.write() = HeaderRefState::Start;
+                Ok(IOResult::Done(page))
             }
         }
     }
@@ -3408,7 +3493,8 @@ impl Pager {
 
     pub(crate) fn get_schema_cookie(&self) -> IOResultOr<u32> {
         self.with_header(|header| {
-            if self.db_initialized() {
+            // Each statement reads the cookie, and the reserved space almost never changes.
+            if self.get_reserved_space() != Some(header.reserved_space) && self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
             }
             header.schema_cookie.get()
@@ -3835,7 +3921,10 @@ impl Pager {
             io_yield_one!(crate::Completion::new_yield());
         }
         let pending = if self.has_pending_reads.load(Ordering::Acquire) {
-            self.pending_reads.read().get(&page_idx).cloned()
+            self.pending_reads
+                .read()
+                .as_deref()
+                .and_then(|pending_reads| pending_reads.get(&page_idx).cloned())
         } else {
             None
         };
@@ -3910,11 +3999,16 @@ impl Pager {
     fn insert_pending_read(&self, page_idx: i64, pending: PendingRead) {
         let mut pending_reads = self.pending_reads.write();
         self.has_pending_reads.store(true, Ordering::Release);
-        pending_reads.insert(page_idx, pending);
+        pending_reads
+            .get_or_insert_with(Box::default)
+            .insert(page_idx, pending);
     }
 
     fn remove_pending_read(&self, page_idx: i64) {
         let mut pending_reads = self.pending_reads.write();
+        let Some(pending_reads) = pending_reads.as_deref_mut() else {
+            return;
+        };
         pending_reads.remove(&page_idx);
         if pending_reads.is_empty() {
             self.has_pending_reads.store(false, Ordering::Release);
@@ -4397,7 +4491,12 @@ impl Pager {
     #[instrument(skip_all, level = Level::DEBUG)]
     fn try_spill_dirty_pages(&self) -> IOResultOr<()> {
         loop {
-            let state = self.spill_state.read().clone();
+            let state = self
+                .spill_state
+                .read()
+                .as_deref()
+                .cloned()
+                .unwrap_or(SpillState::Idle);
             match state {
                 SpillState::Idle => {
                     // Check if spilling is needed
@@ -4431,10 +4530,11 @@ impl Pager {
                                 // carrying the pinned `pages` across each yield.
                                 match wal.prepare_wal_start(page_sz)? {
                                     Some(c) => {
-                                        *self.spill_state.write() = SpillState::PreparingWalStart {
-                                            pages,
-                                            completion: c,
-                                        };
+                                        *self.spill_state.write() =
+                                            Some(Box::new(SpillState::PreparingWalStart {
+                                                pages,
+                                                completion: c,
+                                            }));
                                         // Loop to handle the new state (which will
                                         // yield if the completion isn't finished).
                                         continue;
@@ -4456,7 +4556,10 @@ impl Pager {
                                     return Ok(IOResult::Done(()));
                                 }
                                 *self.spill_state.write() =
-                                    SpillState::WritingToDisk { pages, completions };
+                                    Some(Box::new(SpillState::WritingToDisk {
+                                        pages,
+                                        completions,
+                                    }));
                                 io_yield_one!(group.build());
                             }
                         }
@@ -4470,10 +4573,10 @@ impl Pager {
                     // marks the WAL initialized.
                     let wal = self.wal.as_ref().expect("PreparingWalStart requires a WAL");
                     let finish_c = wal.prepare_wal_finish(self.get_sync_type())?;
-                    *self.spill_state.write() = SpillState::PreparingWalFinish {
+                    *self.spill_state.write() = Some(Box::new(SpillState::PreparingWalFinish {
                         pages,
                         completion: finish_c,
-                    };
+                    }));
                     continue;
                 }
                 SpillState::PreparingWalFinish { pages, completion } => {
@@ -4516,7 +4619,7 @@ impl Pager {
                         pages.len()
                     );
                     }
-                    *self.spill_state.write() = SpillState::Idle;
+                    *self.spill_state.write() = None;
                     trace!(
                         "try_spill_dirty_pages: successfully spilled {} / {} pages to WAL",
                         spilled_count,
@@ -4535,7 +4638,7 @@ impl Pager {
                     }
                     // All I/O complete, finish ephemeral spill
                     self.finish_ephemeral_spill(&pages);
-                    *self.spill_state.write() = SpillState::Idle;
+                    *self.spill_state.write() = None;
                     trace!(
                         "try_spill_dirty_pages: successfully spilled {} pages to disk",
                         pages.len()
@@ -4581,13 +4684,13 @@ impl Pager {
                     }
                 }
             }
-            *self.spill_state.write() = SpillState::Idle;
+            *self.spill_state.write() = None;
             return Ok(IOResult::Done(()));
         }
-        *self.spill_state.write() = SpillState::WritingToWal {
+        *self.spill_state.write() = Some(Box::new(SpillState::WritingToWal {
             pages,
             completions: vec![c.clone()],
-        };
+        }));
         io_yield_one!(c);
     }
 
@@ -4595,7 +4698,12 @@ impl Pager {
     /// This prevents publishing WAL metadata that references frames that are not yet durable.
     fn wait_for_spill_completions(&self) -> IOResultOr<()> {
         loop {
-            let state = self.spill_state.read().clone();
+            let state = self
+                .spill_state
+                .read()
+                .as_deref()
+                .cloned()
+                .unwrap_or(SpillState::Idle);
             if matches!(state, SpillState::Idle) {
                 return Ok(IOResult::Done(()));
             }
@@ -6420,7 +6528,7 @@ impl Pager {
     /// even when another thread finishes completions.
     #[cfg(anodized_panic)]
     fn no_wal_spill_write_in_flight(&self) -> bool {
-        !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+        !matches!(self.spill_state.read().as_deref(), Some(SpillState::WritingToWal { completions, .. })
             if completions.iter().any(|c| !c.finished()))
     }
 
@@ -6450,13 +6558,15 @@ impl Pager {
     }
 
     fn reset_internal_states(&self) {
-        self.pending_reads.write().clear();
+        if let Some(pending_reads) = self.pending_reads.write().as_deref_mut() {
+            pending_reads.clear();
+        }
         *self.checkpoint_state.write() = CheckpointState::default();
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
         *self.allocate_page_state.write() = AllocatePageState::Start;
         *self.free_page_state.write() = FreePageState::Start;
-        *self.spill_state.write() = SpillState::Idle;
+        *self.spill_state.write() = None;
         #[cfg(feature = "autovacuum")]
         if let Some(vacuum_state) = self.vacuum_state.write().as_deref_mut() {
             vacuum_state.ptrmap_get_state = PtrMapGetState::Start;
@@ -6845,8 +6955,53 @@ mod tests {
     use crate::storage::wal::{Wal, WalFile, WalFileShared};
     use crate::util::IOExt;
 
-    use super::{default_page1, CacheFlushState, Page, PageRef, Pager, SharedPagerState};
+    use super::{
+        default_page1, payload_overflow_threshold_max, payload_overflow_threshold_min,
+        CacheFlushState, Page, PageInner, PageRef, PageType, Pager, SharedPagerState,
+    };
     use crate::{Buffer, Completion, CompletionError, LimboError};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// `cell_raw_region` has a short path for a usual cell. It must give the same region as the
+    /// complete rules, also for a cell at the end of a page and for a corrupt cell.
+    #[test]
+    fn short_path_of_cell_raw_region_agrees_with_the_complete_rules() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        for page_size in [512, 4096, 65536] {
+            let mut buf = vec![0; page_size];
+            for page_type in [
+                PageType::IndexInterior,
+                PageType::TableInterior,
+                PageType::IndexLeaf,
+                PageType::TableLeaf,
+            ] {
+                let max_local = payload_overflow_threshold_max(page_type, page_size);
+                let min_local = payload_overflow_threshold_min(page_type, page_size);
+                for _ in 0..20_000 {
+                    let bytes_after_start = if rng.random_bool(0.5) { 12 } else { page_size };
+                    let start = page_size - rng.random_range(1..=bytes_after_start);
+                    // Many varints of the cell have one or two bytes, and some have more.
+                    for byte in buf[start..].iter_mut().take(20) {
+                        let is_last_of_varint = rng.random_bool(0.6);
+                        *byte = rng.random_range(0..0x80) | u8::from(!is_last_of_varint) << 7;
+                    }
+                    assert_eq!(
+                        PageInner::cell_raw_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        PageInner::unusual_cell_region(
+                            &buf, start, page_size, max_local, min_local, page_type
+                        )
+                        .ok(),
+                        "{page_type:?} at {start} of {page_size}: {:?}",
+                        &buf[start..page_size.min(start + 20)]
+                    );
+                }
+            }
+        }
+    }
 
     /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
     /// field once. Their results must be the results of the separate checks
@@ -6906,7 +7061,7 @@ mod tests {
         completion.abort();
         *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
             page: default_page1(None),
-            completion: Some(completion),
+            completion,
         };
         pager.reset_checkpoint_state();
         pager.io.block(|| pager.with_header(|_| ())).unwrap();
@@ -7438,7 +7593,11 @@ mod ptrmap_tests {
             IOResult::IO(_) => panic!("cache hit should not yield"),
         }
         assert!(
-            pager.pending_reads.read().is_empty(),
+            pager
+                .pending_reads
+                .read()
+                .as_deref()
+                .is_none_or(|pending_reads| pending_reads.is_empty()),
             "pending_reads must stay empty on cache-hit path"
         );
     }
@@ -7502,7 +7661,11 @@ mod ptrmap_tests {
             "the disk-read completion from pending_reads should be returned"
         );
         assert!(
-            pager.pending_reads.read().get(&target_idx).is_none(),
+            pager
+                .pending_reads
+                .read()
+                .as_deref()
+                .is_none_or(|pending_reads| !pending_reads.contains_key(&target_idx)),
             "pending_reads entry must be cleared once read_page_nonblock returns Done"
         );
     }

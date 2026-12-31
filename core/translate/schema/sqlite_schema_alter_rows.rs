@@ -551,7 +551,7 @@ fn emit_rename_sqlite_sequence_entry(
 
 /// Stores the `CREATE TABLE` text of `table`, which `ALTER TABLE` has
 /// changed the columns of, in the row of the table `name`.
-fn emit_update_of_table_sql(
+pub(super) fn emit_update_of_table_sql(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     namespace: NamespaceId,
@@ -565,7 +565,7 @@ fn emit_update_of_table_sql(
         id: namespace,
     };
     let stored_name = resolver.mangle_name(namespace, name);
-    let sql = table.to_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
+    let sql = table.stored_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
     emit_update_of_stored_sql(
         program,
         ctx,

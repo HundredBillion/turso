@@ -1,10 +1,12 @@
 use std::ops::{Deref, DerefMut};
 use std::slice::SliceIndex;
 
+use super::affinity::Affinity;
+use super::execute::apply_affinity_char;
 use super::{decode_serial_type_into_register, Register, ValueIteratorExt};
 use crate::alloc::{TryClone, TryReserveError};
 use crate::types::{AggContext, ImmutableRecord, NanPolicy, RecordBuf, Text, ValueIterator};
-use crate::{Numeric, Value};
+use crate::{turso_debug_assert, Numeric, Value};
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
 /// dialect rule; general mutation uses a guard before another instruction reads it.
@@ -32,13 +34,10 @@ impl Registers {
         self.values = values.into_boxed_slice();
     }
 
-    pub(crate) fn swap(&mut self, left: usize, right: usize) {
-        self.values.swap(left, right);
-    }
-
     #[inline]
-    pub(super) fn set_value(&mut self, index: usize, value: Value) {
-        self.write(index).set_value(value)
+    pub(super) fn set_value(&mut self, index: usize, mut value: Value) {
+        self.nan_policy.normalize(&mut value);
+        self.values[index].set_value(value)
     }
 
     #[inline]
@@ -48,7 +47,11 @@ impl Registers {
 
     #[inline]
     pub(super) fn set_float(&mut self, index: usize, value: crate::Double) {
-        self.write(index).set_float(value)
+        if value.is_nan() && self.nan_policy == NanPolicy::Null {
+            self.set_null(index);
+        } else {
+            self.values[index].set_float(value)
+        }
     }
 
     #[inline]
@@ -88,6 +91,16 @@ impl Registers {
     {
         for register in &mut self.values[range] {
             register.set_null();
+        }
+    }
+
+    /// Aborts the aggregates of native extensions. NULL is never NaN, so this
+    /// write needs no guard.
+    pub(super) fn clear_native_aggregates(&mut self) {
+        for register in &mut self.values {
+            if matches!(register, Register::Aggregate(AggContext::Native(_))) {
+                register.set_null();
+            }
         }
     }
 
@@ -179,34 +192,6 @@ impl Registers {
             .decode_into_registers_after(column, dests, nan_policy)
     }
 
-    /// Decode a field from a blob register, or write NULL for a missing field.
-    // StructField and UnionExtract run this for each row. See decode_column.
-    #[inline(always)]
-    pub(super) fn decode_blob_column(
-        &mut self,
-        source: usize,
-        offset: usize,
-        column: usize,
-        dest: usize,
-    ) -> crate::Result<()> {
-        let nan_policy = self.nan_policy;
-        let (source, dests) = self.read_and_write(source, dest..dest + 1);
-        let dest = &mut dests[0];
-        let decoded = match source.get_value() {
-            Value::Blob(blob) => {
-                ValueIterator::new(&blob[offset..])?.nth_into_register(column, dest, nan_policy)
-            }
-            _ => None,
-        };
-        match decoded {
-            Some(result) => result,
-            None => {
-                dest.set_null();
-                Ok(())
-            }
-        }
-    }
-
     // Only the decoders above can borrow unguarded outputs. Each gives this
     // register file's rule to the record decoder, which applies it to each
     // REAL as it writes it. A value written before an error follows the rule.
@@ -279,21 +264,18 @@ impl Registers {
     /// write needs no guard.
     #[inline]
     pub(super) fn copy(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
-        if src == dst {
-            return Ok(());
+        // A number or NULL holds no heap memory, so its copy cannot fail.
+        match self.values[src] {
+            Register::Value(Value::Numeric(number)) => self.values[dst].set_numeric(number),
+            Register::Value(Value::Null) => self.values[dst].set_null(),
+            _ => return self.copy_heap_value(src, dst),
         }
-        // A number or NULL holds no heap memory, so the copy writes it over a
-        // number or NULL in place, without a call to try_clone_from.
-        let heapless = match &self.values[src] {
-            Register::Value(Value::Numeric(n)) => Some(Value::Numeric(*n)),
-            Register::Value(Value::Null) => Some(Value::Null),
-            _ => None,
-        };
-        if let Some(value) = heapless {
-            match &mut self.values[dst] {
-                Register::Value(dst @ (Value::Null | Value::Numeric(_))) => *dst = value,
-                dst => *dst = Register::Value(value),
-            }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn copy_heap_value(&mut self, src: usize, dst: usize) -> Result<(), TryReserveError> {
+        if src == dst {
             return Ok(());
         }
         let [src, dst] = self
@@ -301,6 +283,33 @@ impl Registers {
             .get_disjoint_mut([src, dst])
             .expect("Copy source and destination registers are distinct");
         dst.try_clone_from(src)
+    }
+
+    /// Moves the contents of register `src` to register `dst`, and leaves NULL
+    /// in register `src`. The contents of `src` follow the NaN rule already.
+    #[inline]
+    pub(super) fn move_register(&mut self, src: usize, dst: usize) {
+        match self.values[src] {
+            Register::Value(Value::Numeric(number)) => self.values[dst].set_numeric(number),
+            _ => self.values.swap(src, dst),
+        }
+        self.values[src].set_null();
+    }
+
+    /// Applies the affinity characters in `affinities` to the registers that
+    /// start at register `start`. An affinity can convert a text to a number,
+    /// but no text is the number NaN, so this write needs no guard.
+    #[inline]
+    pub(super) fn apply_affinities(&mut self, start: usize, affinities: &str) {
+        let registers = &mut self.values[start..start + affinities.len()];
+        for (register, &affinity) in registers.iter_mut().zip(affinities.as_bytes()) {
+            apply_affinity_char(register, Affinity::from_char_code(affinity));
+            turso_debug_assert!(
+                self.nan_policy == NanPolicy::Preserve
+                    || !matches!(register, Register::Value(value) if value.is_nan()),
+                "an affinity made a NaN"
+            );
+        }
     }
 
     /// The integer that register `index` holds, to change in place. Returns
@@ -517,15 +526,6 @@ mod tests {
                 assert_eq!(registers.decode_record_columns(source, 1, 1..3).unwrap(), 1);
                 assert!(registers[1].get_value().is_nan());
             }
-
-            // Struct and union fields arrive inside opaque blobs, not scalar values.
-            let mut blob = crate::alloc::vec![42];
-            blob.extend_from_slice(record.get_payload());
-            registers.set_blob(0, blob).unwrap();
-            registers.decode_blob_column(0, 1, 1, 1).unwrap();
-            assert!(registers[1].get_value().is_nan());
-            registers.decode_blob_column(0, 1, 2, 1).unwrap();
-            assert!(registers[1].is_null());
         }
     }
 
@@ -554,12 +554,6 @@ mod tests {
                 assert_eq!(registers.decode_record_columns(source, 1, 1..3).unwrap(), 1);
                 assert!(registers[1].is_null());
             }
-            let mut blob = crate::alloc::vec![42];
-            blob.extend_from_slice(record.get_payload());
-            registers.set_blob(0, blob).unwrap();
-            registers.set_int(1, 99);
-            registers.decode_blob_column(0, 1, 1, 1).unwrap();
-            assert!(registers[1].is_null());
         }
     }
 

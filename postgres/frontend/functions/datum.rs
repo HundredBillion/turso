@@ -22,7 +22,7 @@
 //! | `text`, `varchar`, `name`, `cstring` | text | [get_text] | [text], [cstring] |
 //! | `bpchar` | text, with the spaces that pad it to its length | [get_text] | [text] |
 //! | `bytea` | blob | [get_bytea] | [bytea] |
-//! | `numeric` | blob: the header, the weight and the digits of base 10000, or the header only for NaN and the infinities | `numeric::get_numeric` | `numeric::make_result` |
+//! | `numeric` | blob: PostgreSQL's `NumericData` without its varlena header | `numeric::get_numeric` | `numeric::make_result` |
 //! | each array type, `int2vector`, `oidvector` | blob: a form byte, the dimensions, the element type, the bounds, the null bitmap and the elements | `arrayfuncs::ArrayType::from_datum` | `arrayfuncs::construct_array`, `arrayfuncs::construct_md_array`, `arrayfuncs::construct_empty_array` |
 //! | `inet`, `cidr` | blob: the family, the bits of the netmask and the address | `network::get_inet` | `network::inet` |
 //! | `macaddr` | blob of 6 bytes | `mac::get_macaddr` | `mac::macaddr` |
@@ -32,6 +32,34 @@
 //!
 //! The documentation of the module of a type that is a blob has each byte
 //! of the form.
+//!
+//! # Differences from PostgreSQL's bytes
+//!
+//! A type has the bytes that PostgreSQL has in a table page, with only the
+//! differences in this table. A layout of our own stays only where it is
+//! clearly better than PostgreSQL's.
+//!
+//! | Values | Here | PostgreSQL | Why |
+//! |--------|------|------------|-----|
+//! | each type of variable length | no varlena header | a header of 1 or 4 bytes before the value | the SQLite record has the length of the value |
+//! | integers and types that are an integer here | 0 to 8 bytes, as the value needs | `typlen` bytes | the SQLite record does this for each integer |
+//! | `float4` | a float of 8 bytes | 4 bytes | the SQLite record has only floats of 8 bytes. PostgreSQL's form is smaller |
+//! | a NaN in a `float4` or `float8` column | one NaN, without a sign | the sign and the bits that the operation gave | the record has one NaN, and all NaNs are equal in PostgreSQL. A NaN in an array or a geometric type has PostgreSQL's bits |
+//! | a large value | its bytes, in overflow pages | compressed, or in the TOAST table, when the row has more than about 2 kB and the storage of the column permits it | the engine has overflow pages for a large record. PostgreSQL's form can be smaller |
+//! | `name` | a text of its own length | 64 bytes, with zero bytes after the text | smaller: `'id'` is 2 bytes here |
+//! | arrays, `int2vector`, `oidvector` | the layout in `arrayfuncs.rs` | `ArrayType` | smaller, and code does not walk over the elements before the one that it needs |
+//! | `jsonb` | no varlena header on a number and no alignment padding | both | 1.6 times smaller for an array of decimals |
+//! | `pg_node_tree`, such as `pg_attrdef.adbin` | a text of tursopg's typed tree, in the form of `node_text.rs`. For the CHECK of a domain, its SQL text and its oid | a text of PostgreSQL's nodes | the two programs have different trees |
+//! | the oid of a user's type, or of a label of an enum | the oid that this database gave it | the oid that the server gave it | the two programs count oids from different numbers |
+//!
+//! A composite value also has a layout of its own (`rowtypes.rs`), but no
+//! table can store one.
+//!
+//! `tests/type_differential/stored_bytes.rs` compares the stored values with
+//! a PostgreSQL server. Its module `layouts` has this table as code, and
+//! another difference fails the test. To add one, add its row here, specify
+//! its bytes in the module of the type, and add it to `as_tursopg_stores` in
+//! `layouts`. The test does not have `pg_node_tree`.
 //!
 //! A family of ports that adds a type adds the row of the type here and the
 //! functions that read and write its form.
@@ -44,32 +72,32 @@ use turso_core::alloc::{TursoFromIterator, ALLOC_ERR_MSG};
 use turso_core::{Value, ValueBlob};
 
 /// `PG_RETURN_BOOL`.
-pub(super) fn bool(value: bool) -> Value {
+pub(crate) fn bool(value: bool) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_INT16`.
-pub(super) fn int16(value: i16) -> Value {
+pub(crate) fn int16(value: i16) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_INT32`.
-pub(super) fn int32(value: i32) -> Value {
+pub(crate) fn int32(value: i32) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_INT64`.
-pub(super) fn int64(value: i64) -> Value {
+pub(crate) fn int64(value: i64) -> Value {
     Value::from_i64(value)
 }
 
 /// `PG_RETURN_OID`.
-pub(super) fn oid(value: u32) -> Value {
+pub(crate) fn oid(value: u32) -> Value {
     Value::from_i64(i64::from(value))
 }
 
 /// `PG_RETURN_CHAR`: a value of the type `"char"`.
-pub(super) fn char(value: u8) -> Value {
+pub(crate) fn char(value: u8) -> Value {
     Value::from_i64(i64::from(value))
 }
 
@@ -84,17 +112,17 @@ pub(super) fn float8(value: f64) -> Value {
 }
 
 /// `PG_RETURN_TEXT_P`.
-pub(super) fn text(value: impl Into<String>) -> Value {
+pub(crate) fn text(value: impl Into<String>) -> Value {
     Value::build_text(value.into())
 }
 
 /// `PG_RETURN_CSTRING`.
-pub(super) fn cstring(value: impl Into<String>) -> Value {
+pub(crate) fn cstring(value: impl Into<String>) -> Value {
     Value::build_text(value.into())
 }
 
 /// `PG_RETURN_BYTEA_P`.
-pub(super) fn bytea(value: Vec<u8>) -> Value {
+pub(crate) fn bytea(value: Vec<u8>) -> Value {
     blob(value)
 }
 
@@ -107,7 +135,7 @@ pub(super) fn blob(bytes: Vec<u8>) -> Value {
 }
 
 /// `DatumGetBool`.
-pub(super) fn get_bool(value: &Value) -> bool {
+pub(crate) fn get_bool(value: &Value) -> bool {
     match integer(value) {
         0 => false,
         1 => true,
@@ -121,17 +149,17 @@ pub(super) fn get_int16(value: &Value) -> i16 {
 }
 
 /// `DatumGetInt32`.
-pub(super) fn get_int32(value: &Value) -> i32 {
+pub(crate) fn get_int32(value: &Value) -> i32 {
     i32::try_from(integer(value)).expect("an int4 datum")
 }
 
 /// `DatumGetInt64`.
-pub(super) fn get_int64(value: &Value) -> i64 {
+pub(crate) fn get_int64(value: &Value) -> i64 {
     integer(value)
 }
 
 /// `DatumGetObjectId`.
-pub(super) fn get_oid(value: &Value) -> u32 {
+pub(crate) fn get_oid(value: &Value) -> u32 {
     u32::try_from(integer(value)).expect("an oid datum")
 }
 
@@ -139,11 +167,27 @@ pub(super) fn get_oid(value: &Value) -> u32 {
 /// Datum in PostgreSQL, for the types that a binary-coercible cast of
 /// pg_cast (castmethod 'b') connects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Int32Form {
+enum Int32Form {
     /// `int4`: an integer -2147483648 to 2147483647.
     Signed,
     /// `oid`, the `reg*` types, `xid` and `cid`: an integer 0 to 4294967295.
     Unsigned,
+}
+
+/// The value of a binary-coercible cast of `value` to the type `ty`. It
+/// differs from `value` only when `ty` is int4 or an oid type
+/// ([int32_form]). A domain over such a type is cast to its base type first,
+/// because the domain has the form of its base type.
+pub(crate) fn relabel(value: &Value, ty: turso_pg_catalog::Oid) -> Value {
+    match (int32_form(ty), value) {
+        (Some(form), value) if !matches!(value, Value::Null) => relabel_int32(value, form),
+        _ => value.clone(),
+    }
+}
+
+/// Whether [relabel] to `ty` can change a value.
+pub(crate) fn relabel_converts(ty: turso_pg_catalog::Oid) -> bool {
+    int32_form(ty).is_some()
 }
 
 /// The [Int32Form] of the type `ty`, or `None` for a type of another form.
@@ -179,7 +223,7 @@ fn int32_form(ty: turso_pg_catalog::Oid) -> Option<Int32Form> {
 
 /// The value of a binary-coercible cast to a type of form `to`: the same 32
 /// bits as `value`, which has one of the two [Int32Form]s.
-pub(super) fn relabel_int32(value: &Value, to: Int32Form) -> Value {
+fn relabel_int32(value: &Value, to: Int32Form) -> Value {
     let stored = integer(value);
     let signed = i32::try_from(stored);
     let unsigned = u32::try_from(stored);
@@ -219,7 +263,7 @@ pub(super) fn get_float8(value: &Value) -> f64 {
 }
 
 /// `DatumGetTextPP` and `DatumGetCString`.
-pub(super) fn get_text(value: &Value) -> &str {
+pub(crate) fn get_text(value: &Value) -> &str {
     match value {
         Value::Text(text) => text.as_str(),
         other => panic!("{other:?} is not a text datum"),
@@ -227,7 +271,7 @@ pub(super) fn get_text(value: &Value) -> &str {
 }
 
 /// `DatumGetByteaPP`.
-pub(super) fn get_bytea(value: &Value) -> &[u8] {
+pub(crate) fn get_bytea(value: &Value) -> &[u8] {
     match value {
         Value::Blob(blob) => blob,
         other => panic!("{other:?} is not a blob datum"),
@@ -245,6 +289,16 @@ fn float(value: &Value) -> f64 {
         Value::Numeric(turso_core::Numeric::Float(float)) => f64::from(*float),
         other => panic!("{other:?} is not a float datum"),
     }
+}
+
+/// The `int32` at the byte `at` of a value that is a blob.
+pub(super) fn read_i32(bytes: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+/// The `uint32` at the byte `at` of a value that is a blob.
+pub(super) fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
 #[cfg(test)]

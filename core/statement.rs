@@ -131,103 +131,15 @@ impl StatementOrigin {
     }
 }
 
-/// Structured type information for a result column.
+/// The type of a result column of a statement that a typed dialect compiled.
 ///
-/// Returned by [`Statement::get_column_type_info`]. Surfaces the array depth
-/// and custom-type resolution that the SQLite-compat `get_column_decltype`
-/// API does not expose, and also carries the inferred-affinity result for
-/// computed expressions (`SELECT 1+1`, function calls in subqueries, etc.)
-/// — the consumer asks one question, the API decides which path applies.
-///
-/// For a direct table-column reference, `declared_name` is the literal
-/// string the user wrote in CREATE TABLE (`"INTEGER"`, `"cents"`,
-/// `"VARCHAR"`), `array_dimensions` is the bracket depth, and `base_type` /
-/// `kind` carry any CREATE TYPE / CREATE DOMAIN resolution.
-///
-/// For a literal (`SELECT 42`, `SELECT 'x'`, `SELECT 3.14`), `declared_name`
-/// is the primitive that matches the literal's parsed value type
-/// (`"INTEGER"`, `"TEXT"`, `"REAL"`). For a typed expression — CAST, rowid,
-/// or anything else SQLite's affinity rules can pin down — it's the
-/// inferred primitive. In both cases `array_dimensions` is `0`, `base_type`
-/// is `None`, and `kind` is [`ColumnTypeKind::Builtin`]. An expression whose
-/// type is a custom type (`CAST(x AS cents)`, `coalesce(cents_col, 0)`, a
-/// function declared to return one) is reported exactly like a column of
-/// that type: `declared_name` is the type's name, `base_type` the primitive
-/// it is stored as, and `kind` its kind. When none of these paths
-/// produces a usable primitive (binary arithmetic that SQLite refuses to
-/// propagate through, BLOB literals, NULL literals, function calls without
-/// declared return affinity), `get_column_type_info` returns `Ok(None)`
-/// rather than fabricating a name — callers can fall through to their own
-/// default.
-///
-/// New fields may be added over time; the struct is marked
-/// `#[non_exhaustive]` so consumers must use struct-update or accessor
-/// patterns rather than exhaustive matches.
+/// Returned by [`Statement::get_column_type_info`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ColumnTypeInfo {
-    /// The declared type name as written in CREATE TABLE — e.g. `"INTEGER"`,
-    /// `"VARCHAR"`, or the name of a `CREATE TYPE` / `CREATE DOMAIN` such as
-    /// `"cents"`. `get_column_decltype` returns it with the type's parameters.
-    pub declared_name: String,
-    /// Array dimensionality: `0` for scalar columns, `1` for `INTEGER[]`,
-    /// `2` for `TEXT[][]`, etc.
-    pub array_dimensions: u32,
-    /// For columns whose declared type resolves to a `CREATE TYPE` or
-    /// `CREATE DOMAIN` definition, this is the underlying primitive type name
-    /// (`"INTEGER"`, `"TEXT"`, `"REAL"`, `"BLOB"`, or `"NUMERIC"`). `None`
-    /// when the declared name is a built-in primitive directly.
-    ///
-    /// Use this to distinguish "the user wrote `INTEGER`" (base_type: `None`)
-    /// from "the user wrote `cents`, which happens to be INTEGER underneath"
-    /// (base_type: `Some("INTEGER")`).
-    pub base_type: Option<String>,
-    /// How the type writes a value as text (`Type::output`), followed through
-    /// a domain to the type it is based on.
-    pub output: Option<crate::types::TextOutput>,
-    /// Classification of the declared type. Distinguishes `BUILTIN` (the
-    /// declared name is a primitive) from the four `CREATE TYPE`/`CREATE
-    /// DOMAIN` flavours.
-    ///
-    /// This matters for callers like wire-protocol layers that need to map
-    /// a column to its native type code: a column declared as a `STRUCT`
-    /// type stores a BLOB on disk (`base_type` is `Some("BLOB")`), but the
-    /// caller usually wants to expose it as a composite/JSON type rather
-    /// than raw bytes. The `kind` field carries that distinction directly
-    /// without forcing the caller to re-query the schema.
-    pub kind: ColumnTypeKind,
-    /// The type that the dialect assigned to the column, such as a pg_type
-    /// oid and type modifier. `None` when the dialect assigned none.
+    /// The type that the dialect's typer gave the column, such as a pg_type oid and a type
+    /// modifier.
     pub dialect_type: Option<crate::ast::DialectType>,
-}
-
-/// Classification of a result column's declared type.
-///
-/// Returned as part of [`ColumnTypeInfo`]. `#[non_exhaustive]` so that new
-/// kinds (e.g. for future enum or table-row types) can be added without a
-/// breaking change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ColumnTypeKind {
-    /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
-    /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
-    Builtin,
-    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
-    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
-    /// primitive (see `base_type`) and an encode pipeline.
-    Custom,
-    /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
-    /// Shares an underlying primitive with its base type but adds CHECK
-    /// constraints; values are otherwise identical to the base.
-    Domain,
-    /// A composite type defined with `CREATE TYPE name AS STRUCT(...)`.
-    /// Values are stored as BLOBs containing the packed record; the
-    /// declared name carries the field schema.
-    Struct,
-    /// A tagged union defined with `CREATE TYPE name AS UNION(...)`.
-    /// Values are stored as BLOBs containing a tag and a payload; the
-    /// declared name carries the variant schema.
-    Union,
 }
 
 /// The table column that a result column reads.
@@ -413,6 +325,12 @@ impl Statement {
                 SqlText::Dialect
             },
         })
+    }
+
+    /// When the statement and its transaction started, read while this statement was compiled.
+    /// `'now'::timestamptz` became this time. None when no constant used it.
+    pub fn statement_times_at_compile(&self) -> Option<crate::dialect::StatementTimes> {
+        self.program.statement_times_at_compile
     }
 
     /// Mark this statement as the parked backing statement of an incremental
@@ -637,7 +555,7 @@ impl Statement {
                     .n_active_blob_statements
                     .fetch_sub(1, Ordering::SeqCst);
             }
-            self.state.stop_counting_as_reader(conn);
+            self.state.end_read(conn);
             let previous = self
                 .connection
                 .n_active_root_statements
@@ -981,19 +899,11 @@ impl Statement {
             let had_pending_tx = self.state.pending_fresh_tx.is_some() && !self.has_returned_row;
             self.rollback_pending_fresh_tx_if_needed();
             if had_pending_tx {
-                // reset(None, None) will set is_active_write = false, but the
-                // connection-level n_active_writes counter needs to be
-                // decremented first or the retry will see a spurious "writer
-                // already active" error at Insn::Transaction.
-                if self.state.is_active_write {
-                    let prev = self
-                        .connection
-                        .n_active_writes
-                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    debug_assert_eq!(prev, 1, "writer count mismatch before statement restart");
-                }
-                self.state.stop_counting_as_reader(&self.connection);
-                self.state.reset(None, None);
+                // The retry starts as a new reader and writer at
+                // Insn::Transaction.
+                self.state.end_write(&self.connection);
+                self.state.end_read(&self.connection);
+                self.state.reset(&self.connection, None, None);
             }
         }
 
@@ -1074,9 +984,10 @@ impl Statement {
         self.state.current_time = Some(now);
     }
 
-    /// Makes a trigger or foreign key action see the statement and
-    /// transaction times of the statement that runs it.
-    pub(crate) fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
+    /// Makes the next run see these statement and transaction times. A
+    /// trigger or foreign key action gets the times of the statement that
+    /// runs it.
+    pub fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
         self.state.statement_times = Some(times);
     }
 
@@ -1347,6 +1258,38 @@ impl Statement {
             )?
         };
 
+        // FIXME(pg-plancache): PostgreSQL keeps the value of `'now'::timestamptz` in a prepared
+        // statement, and computes it again only when a change of the schema or of the search
+        // path touches the statement. Core prepares the statement again after any change, so it
+        // cannot tell whether the value must change, and refuses a new value. A run at the times
+        // of the old value is one transaction with the prepare, so no earlier run saw the old
+        // value, and the run takes the new times.
+        if let (Some(old), Some(new)) = (
+            self.program.statement_times_at_compile,
+            new_program.statement_times_at_compile,
+        ) {
+            let runs_at_old_times = self
+                .state
+                .statement_times
+                .is_some_and(|run| run.transaction == old.transaction);
+            if !runs_at_old_times && old.transaction != new.transaction {
+                return Err(LimboError::NotSupported(
+                    "a prepared statement whose constant depends on the time of the transaction, such as 'now', cannot be prepared again in a later transaction"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // Values bound before stay bound, in the stored form of the old parameter types.
+        // FIXME(pg-plancache): PostgreSQL replans with the parameter types fixed. Core
+        // types the statement again, so a parameter can get another type.
+        if self.program.parameters.dialect_types() != new_program.parameters.dialect_types() {
+            return Err(LimboError::NotSupported(
+                "a change of the schema gives a parameter of a prepared statement another type, which is not supported"
+                    .to_string(),
+            ));
+        }
+
         // Save parameters before they are reset
         let parameters = std::mem::take(&mut self.state.parameters);
         let (max_registers, cursor_count) = match self.query_mode {
@@ -1371,6 +1314,8 @@ impl Statement {
         self.reprepare_count = self.reprepare_count.wrapping_add(1);
         // Load the parameters back into the state
         self.state.parameters = parameters;
+        // The run and the constants of the new program have the same transaction start.
+        self.state.statement_times = self.program.statement_times_at_compile;
         Ok(())
     }
 
@@ -1594,32 +1539,12 @@ impl Statement {
         })
     }
 
-    /// Returns rich type information for a result column.
+    /// Returns the type of result column `idx`, which the dialect's typer gave it when the
+    /// statement was compiled.
     ///
-    /// This is Turso's single entry point for "what is the type of this
-    /// column?" — covering both **direct table-column references** (where the
-    /// schema carries declared name, array depth, custom-type kind, and the
-    /// resolved primitive) and **computed expressions** (which report the
-    /// primitive behind the expression's type). The answer is worked out
-    /// when the statement is compiled.
-    ///
-    /// ### Return value
-    ///
-    /// - `Err(_)` when the connection is in SQLite mode, which has no
-    ///   custom types.
-    /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
-    ///   of bounds, when the result column has no schema column behind it
-    ///   and its value may be a blob or anything (including arithmetic on a
-    ///   custom type, whose operator decides the result), or when a join/CTE
-    ///   reference can't be resolved.
-    /// - `Ok(Some(info))` otherwise. For a table-column reference, `info`
-    ///   carries the declared name verbatim; for an expression, `declared_name`
-    ///   is the inferred-affinity primitive (`"INTEGER"`, `"TEXT"`, `"REAL"`,
-    ///   or `"NUMERIC"`) and `kind` is `Builtin`.
-    ///
-    /// This is a Turso-specific API; it has no `sqlite3_*` counterpart. The
-    /// returned struct is `#[non_exhaustive]` so additional metadata can be
-    /// added over time without breaking callers.
+    /// - `Err(_)` when the statement has no typer, which is every statement in SQLite mode.
+    /// - `Ok(None)` for EXPLAIN and EXPLAIN QUERY PLAN, and when `idx` is out of bounds.
+    /// - `Ok(Some(info))` otherwise.
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
         let Some(types) = &self.program.result_column_types else {
             return Err(LimboError::ParseError(
@@ -1810,7 +1735,7 @@ impl Statement {
     /// fields so the subprogram can run again from the beginning.
     pub(crate) fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
-        self.state.reset(None, None);
+        self.state.reset(&self.connection, None, None);
         self.state
             .n_change
             .store(0, std::sync::atomic::Ordering::Release);
@@ -1863,7 +1788,7 @@ impl Statement {
                 && self.has_returned_row
             {
                 // Write statement with RETURNING, user got at least one Row.
-                // With ephemeral-buffered RETURNING, ALL DML completed before any
+                // The RETURNING rows are buffered, so ALL DML completed before any
                 // rows were yielded. The remaining work is just the scan-back
                 // (in-memory) + Halt. Commit the transaction via halt().
                 let mut halt_completed = false;
@@ -1940,7 +1865,7 @@ impl Statement {
                 // yielded a Row (DML still in progress or hit Busy/error), or a
                 // write statement without RETURNING. Rollback to avoid committing
                 // partial DML or silently retrying after transient errors (Busy).
-                statement_failed = self.state.is_active_write;
+                statement_failed = self.state.is_writing();
                 if let Err(abort_err) = self.program.abort(
                     &self.connection,
                     &self.pager,
@@ -1971,26 +1896,17 @@ impl Statement {
                 );
             }
         }
-        // Safety net: if end_statement wasn't reached (e.g. statement dropped
-        // mid-execution), ensure n_active_writes is decremented before reset
-        // clears the flag.
-        if self.state.is_active_write {
-            let previous = self
-                .connection
-                .n_active_writes
-                .fetch_sub(1, Ordering::SeqCst);
-            turso_assert!(
-                previous == 1,
-                "resetting a writer with {previous} active writer(s)"
-            );
-            self.state.is_active_write = false;
-        }
+        // If end_statement was not reached, for example when the statement is
+        // dropped in the middle of its execution, the statement is still the
+        // writer of the connection.
+        self.state.end_write(&self.connection);
         if self.counted_as_active_root && !preserve_active_root_count {
             self.release_active_root_if_counted(statement_failed);
         }
-        self.state.stop_counting_as_reader(&self.connection);
+        self.state.end_read(&self.connection);
         self.cleanup_orphaned_seq_inner_tx();
-        self.state.reset(max_registers, max_cursors);
+        self.state
+            .reset(&self.connection, max_registers, max_cursors);
         self.busy = false;
         self.busy_handler_state = None;
         self.query_timeout_override = None;

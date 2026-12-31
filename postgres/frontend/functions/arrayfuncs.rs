@@ -11,13 +11,13 @@
 //! byte 0        the form of the elements:
 //!                 0            no element is stored: the array is empty,
 //!                              or all its elements are NULL
-//!                 1, 2, 4, 8   integers of that many bytes
+//!                 1, 3, 5, 7   integers of 1, 2, 4 or 8 bytes, with a sign
+//!                 2, 4, 6      integers of 1, 2 or 4 bytes, without a sign
+//!                 8            floats of 4 bytes
 //!                 9            floats of 8 bytes
 //!                 10           texts
 //!                 11           blobs
-//!                 12           mixed: each element starts with a byte that
-//!                              says what it is (1 integer of 8 bytes,
-//!                              2 float, 3 text, 4 blob)
+//!                 12           blobs that all have the same length
 //! byte 1        the number of dimensions, 0 to 6, and the bit 0x80 when
 //!               the array has a null bitmap
 //! bytes 2..6    the pg_type oid of the elements
@@ -26,28 +26,67 @@
 //! then          the null bitmap, if any: one bit for each element, in
 //!               bytes of 8 elements, lowest bit first. A set bit means
 //!               that the element is not NULL.
-//! then          the elements, in the order of storage (the last subscript
-//!               varies fastest):
-//!                 forms 1 to 9     one slot of the width of the form for
-//!                                  each element. A NULL has a slot of
-//!                                  zeros.
-//!                 forms 10 to 12   for each element the offset of its end
+//! then          the elements that are not NULL, in the order of storage
+//!               (the last subscript varies fastest). A NULL has only its
+//!               bit in the null bitmap.
+//!                 forms 1 to 9     each element in the width of the form
+//!                 forms 10 and 11  for each element the offset of its end
 //!                                  (4 bytes), then the bytes of all the
 //!                                  elements. Offsets count from the first
-//!                                  byte after the offsets. A NULL has no
-//!                                  bytes.
+//!                                  byte after the offsets.
+//!                 form 12          the length of each element (4 bytes),
+//!                                  then the elements
 //! ```
 //!
 //! An element is the value of its type in the stored form of that type: an
 //! integer, a float, a text or a blob. The blob of an array says which, so
-//! that code can read an array without the catalog. The integers of one
-//! array all have the smallest width that holds each of them. The mixed
-//! form is for a type whose values do not all have the same form.
+//! that code can read an array without the catalog. The values of one array
+//! decide its form:
+//! - Integers have the first form from 1 to 7 that holds all of them.
+//! - Floats have the form 8 when that changes no bit of an element, which is
+//!   so for each `float4`.
+//! - Blobs have the form 12 when they all have the same length.
 //!
-//! Reading the element at a position takes the same time for each position
-//! and each form. [ArrayType] reads an array in place, and gives each
-//! element as an [ArrayElement], which borrows the bytes of a text or a
-//! blob.
+//! [ArrayType] reads an array in place, and gives each element as an
+//! [ArrayElement], which borrows the bytes of a text or a blob. In an array
+//! with no null bitmap it finds each element in one step. With a null bitmap
+//! it counts the bits before the element, 64 in one step, so code that reads
+//! many elements uses [ArrayType::iter].
+//!
+//! # Why this is not PostgreSQL's `ArrayType`
+//!
+//! PostgreSQL stores `ndim`, `dataoffset` and `elemtype` (4 bytes each), the
+//! dimensions, the null bitmap and then the elements. Each element has the
+//! `typlen` and the `typalign` of its type: an integer has its full width, a
+//! text has a varlena header of 4 bytes and alignment padding, and a NULL has
+//! no bytes.
+//!
+//! The bytes of an array of 1000 elements, without the varlena header:
+//!
+//! | Array | Here | PostgreSQL |
+//! |-------|------|------------|
+//! | `int4[]`, each element 0 to 99 | 1014 | 4020 |
+//! | `int8[]`, each element 0 to 99 | 1014 | 8020 |
+//! | `text[]`, 5 bytes in each element | 9014 | 12020 |
+//! | `float8[]`, values that a `float4` does not hold | 8014 | 8020 |
+//! | `uuid[]` | 16018 | 16020 |
+//! | `float4[]` | 4014 | 4020 |
+//! | `int4[]`, large integers, 900 of the elements are NULL | 539 | 548 |
+//! | `text[]`, 5 bytes in each element, 900 of the elements are NULL | 1039 | 1348 |
+//!
+//! The advantages:
+//! - An array of small integers is up to 8 times smaller.
+//! - `a[500]` of a `text[]`, or of an array with a NULL, does not read the
+//!   elements before it. PostgreSQL walks over the 499 elements.
+//! - Code reads an array without the pg_type row of its element type.
+//!
+//! The costs:
+//! - The size of an element depends on the other elements: one large integer
+//!   makes each integer of the array wide.
+//! - A `name` of more than 60 bytes takes up to 3 bytes more in a `name[]`.
+//!   PostgreSQL has 64 bytes for each `name`.
+//!
+//! # NULLs and limits
 //!
 //! The null bitmap is PostgreSQL's: an array can have one and no NULL
 //! element. Each function here gives its result a bitmap exactly when the C
@@ -105,13 +144,13 @@ use crate::functions::error::{
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_UNDEFINED_FUNCTION,
 };
 use crate::functions::lsyscache::{
-    format_type_be, format_type_extended, get_array_type, get_element_type, get_type_io_data,
-    lookup_type_cache, FmgrInfo, IOFuncSelector, TypeCacheEntry, FLOAT8OID,
-    FORMAT_TYPE_ALLOW_INVALID, F_HASH_RECORD, RECORDOID,
+    format_type_be, format_type_extended, get_array_type, get_element_type,
+    get_type_binary_input_info, get_type_io_data, lookup_type_cache, FmgrInfo, IOFuncSelector,
+    TypeCacheEntry, FLOAT8OID, FORMAT_TYPE_ALLOW_INVALID, F_HASH_RECORD, RECORDOID,
 };
 use crate::functions::pqformat::Message;
 use crate::functions::session::Session;
-use crate::functions::{ports, set_ports, Port, Rows, SetPort};
+use crate::functions::{ports, Port, Rows};
 
 pub(super) const PORTS: &[Port] = ports![
     array_in,
@@ -163,10 +202,11 @@ pub(super) const PORTS: &[Port] = ports![
     btoidvectorcmp,
     hashoidvector,
     hashoidvectorextended,
+    ; set:
+    generate_subscripts,
+    generate_subscripts_nodir,
+    array_unnest,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] =
-    set_ports![generate_subscripts, generate_subscripts_nodir, array_unnest];
 
 /// `PG_GETARG_ARRAYTYPE_P`: the argument `n` of a call, which is an array.
 pub(super) fn getarg_arraytype<'a>(call: &Call<'a>, n: usize) -> ArrayType<'a> {
@@ -816,17 +856,8 @@ fn array_recv_internal(
     let nitems = array_get_n_items(dim)? as usize;
     array_check_bounds(dim, l_bound)?;
 
-    let io = get_type_io_data(call.session(), element_type, IOFuncSelector::Receive)?;
-    if io.func == INVALID_OID {
-        return Err(ereport(
-            ERRCODE_UNDEFINED_FUNCTION,
-            format!(
-                "no binary input function available for type {}",
-                format_type_be(call.session(), element_type)?
-            ),
-        ));
-    }
-    let receiveproc = FmgrInfo::new(call, io.func, INVALID_OID);
+    let (typreceive, typioparam) = get_type_binary_input_info(call.session(), element_type)?;
+    let receiveproc = FmgrInfo::new(call, typreceive, INVALID_OID);
 
     if nitems == 0 {
         return Ok(construct_empty_array(element_type));
@@ -856,8 +887,7 @@ fn array_recv_internal(
         // the bytes as a blob and does not say how many it read, so this
         // check is not made. A receive function that returns the number of
         // bytes it read replaces this.
-        let value =
-            receiveproc.call(&[element, datum::oid(io.typioparam), datum::int32(typmod)])?;
+        let value = receiveproc.call(&[element, datum::oid(typioparam), datum::int32(typmod)])?;
         values.push(if itemlen == -1 { Value::Null } else { value });
     }
     form::encode(
@@ -1371,12 +1401,23 @@ fn array_fill_internal(
 fn array_unnest(call: &Call<'_>) -> Result<Rows> {
     // The rows live longer than the call, so they own the bytes.
     let bytes = getarg_arraytype(call, 0).as_bytes().to_vec();
-    let numelems = ArrayType::from_bytes(&bytes).nitems();
-    Ok(Box::new((0..numelems).map(
-        move |nextelem| -> Result<Vec<Value>> {
-            Ok(vec![ArrayType::from_bytes(&bytes).get(nextelem).to_value()])
-        },
-    )))
+    let array = ArrayType::from_bytes(&bytes);
+    let numelems = array.nitems();
+    // Each start at a place in the array takes time, so this reads several
+    // elements from each place. In an array with a null bitmap a start counts
+    // the bits of the whole bitmap, so there it reads many. In other arrays it
+    // reads few, because the allocator of Linux is slower when many texts are
+    // allocated at the same time.
+    let chunk_size = if array.hasnull() { 1000 } else { 32 };
+    let elements = (0..numelems).step_by(chunk_size).flat_map(move |start| {
+        let elements = ArrayType::from_bytes(&bytes).iter().skip(start);
+        let chunk: Vec<Value> = elements
+            .take(chunk_size)
+            .map(ArrayElement::to_value)
+            .collect();
+        chunk
+    });
+    Ok(Box::new(elements.map(|element| Ok(vec![element]))))
 }
 
 /// `array_remove`: the array without the elements that are equal to the
@@ -1555,7 +1596,7 @@ fn trim_array(call: &Call<'_>) -> Result<Value> {
 ///
 /// A NULL subscript is the caller's: PostgreSQL's executor gives NULL for
 /// a fetch with a NULL subscript and does not call this function.
-pub(super) fn array_get_element<'a>(array: ArrayType<'a>, indx: &[i32]) -> ArrayElement<'a> {
+pub(crate) fn array_get_element<'a>(array: ArrayType<'a>, indx: &[i32]) -> ArrayElement<'a> {
     let ndim = array.ndim();
     let (dim, lb) = (array.dims(), array.lbound());
     if ndim != indx.len() || ndim == 0 {
@@ -1581,7 +1622,7 @@ pub(super) fn array_get_element<'a>(array: ArrayType<'a>, indx: &[i32]) -> Array
 ///
 /// A NULL bound is the caller's: PostgreSQL's executor gives NULL for a
 /// slice with a NULL bound and does not call this function.
-fn array_get_slice(
+pub(crate) fn array_get_slice(
     array: ArrayType<'_>,
     upper_indx: &[i32],
     lower_indx: &[i32],
@@ -1623,6 +1664,12 @@ fn array_get_slice(
     let span = &span[..ndim];
     let nitems = array_get_n_items(span)? as usize;
 
+    // The elements of the slice have rising positions in the array. Those
+    // that differ only in the last subscript follow each other there, so only
+    // the first one of such a row needs its position.
+    let row_length = span[ndim - 1] as usize;
+    let mut elements = array.iter();
+    let mut next = 0;
     // The result has a null bitmap when the array has one, also when the
     // slice has no NULL element.
     form::encode(
@@ -1630,13 +1677,20 @@ fn array_get_slice(
         span,
         &[1; MAXDIM][..ndim],
         array.hasnull(),
-        (0..nitems).map(|i| {
+        (0..nitems).map(move |i| {
+            if i % row_length != 0 {
+                next += 1;
+                return elements.next().expect("a position in the array");
+            }
             // The subscripts of the element in the array.
             let mut indx = subscripts_of(i, span);
             for d in 0..ndim {
                 indx[d] += lower[d];
             }
-            array.get(array_get_offset(dim, lb, &indx[..ndim]) as usize)
+            let position = array_get_offset(dim, lb, &indx[..ndim]) as usize;
+            let element = elements.nth(position - next);
+            next = position + 1;
+            element.expect("a position in the array")
         }),
     )
 }
@@ -1744,18 +1798,22 @@ pub(super) fn array_set_element(
     } else {
         (array_get_offset(dim, lb, indx) as usize, 0)
     };
+    let mut old = array.iter();
     form::encode(
         elemtype,
         dim,
         lb,
         newhasnulls,
-        (0..newnitems).map(|i| {
-            if i == offset {
-                value
-            } else if i >= oldstart && i - oldstart < oldnitems {
-                array.get(i - oldstart)
+        (0..newnitems).map(move |i| {
+            let element = if i >= oldstart && i - oldstart < oldnitems {
+                old.next().expect("the array has this element")
             } else {
                 ArrayElement::Null
+            };
+            if i == offset {
+                value
+            } else {
+                element
             }
         }),
     )
@@ -1764,7 +1822,7 @@ pub(super) fn array_set_element(
 /// `construct_array`: an array of one dimension with the lower bound 1 and
 /// the elements `elems`, none of which is NULL. An array of no elements has
 /// no dimension.
-pub(super) fn construct_array(elems: &[Value], elmtype: Oid) -> Result<Value> {
+pub(crate) fn construct_array(elems: &[Value], elmtype: Oid) -> Result<Value> {
     assert!(
         elems.iter().all(|elem| !matches!(elem, Value::Null)),
         "construct_array takes no NULL"
@@ -1779,7 +1837,7 @@ pub(super) fn construct_array(elems: &[Value], elmtype: Oid) -> Result<Value> {
 ///
 /// `elems` can have more values than the array has elements: the rest is
 /// not used.
-pub(super) fn construct_md_array(
+pub(crate) fn construct_md_array(
     elems: &[Value],
     dims: &[i32],
     lbs: &[i32],
@@ -1813,13 +1871,13 @@ pub(super) fn construct_md_array_of<'e>(
 
 /// `deconstruct_array`: the elements of an array in the order of storage. A
 /// NULL element is `Value::Null`.
-pub(super) fn deconstruct_array(array: ArrayType<'_>) -> Vec<Value> {
+pub(crate) fn deconstruct_array(array: ArrayType<'_>) -> Vec<Value> {
     array.iter().map(ArrayElement::to_value).collect()
 }
 
 /// PostgreSQL's `ArrayBuildState`: the elements of an array of one
 /// dimension that a caller makes one element at a time.
-pub(super) struct ArrayBuildState {
+pub(crate) struct ArrayBuildState {
     element_type: Oid,
     dvalues: Vec<Value>,
 }
@@ -1892,7 +1950,7 @@ pub(super) fn make_md_array_result(
 /// PostgreSQL's `ArrayBuildStateArr`: the sub-arrays of an array that a
 /// caller makes one sub-array at a time. The result has one dimension more
 /// than the sub-arrays.
-pub(super) struct ArrayBuildStateArr {
+pub(crate) struct ArrayBuildStateArr {
     array_type: Oid,
     element_type: Oid,
     /// The stored form of each sub-array.
@@ -2051,13 +2109,16 @@ pub(super) fn make_array_result_arr(astate: &ArrayBuildStateArr) -> Result<Value
 
 /// PostgreSQL's `ArrayBuildStateAny`: an [ArrayBuildState] when the values
 /// to collect are not arrays, and an [ArrayBuildStateArr] when they are.
-pub(super) enum ArrayBuildStateAny {
+pub(crate) enum ArrayBuildStateAny {
     Scalar(ArrayBuildState),
     Array(ArrayBuildStateArr),
 }
 
 /// `initArrayResultAny`: a state for values of the type `input_type`.
-fn init_array_result_any(session: &dyn Session, input_type: Oid) -> Result<ArrayBuildStateAny> {
+pub(crate) fn init_array_result_any(
+    session: &dyn Session,
+    input_type: Oid,
+) -> Result<ArrayBuildStateAny> {
     // A type with no array type of its own is an array type, or the next
     // function fails.
     Ok(if get_array_type(session, input_type)? == INVALID_OID {
@@ -2069,7 +2130,7 @@ fn init_array_result_any(session: &dyn Session, input_type: Oid) -> Result<Array
 
 /// `accumArrayResultAny`: adds the value `dvalue` to the state. `astate` is
 /// None at the first call.
-pub(super) fn accum_array_result_any(
+pub(crate) fn accum_array_result_any(
     session: &dyn Session,
     astate: Option<ArrayBuildStateAny>,
     dvalue: &Value,
@@ -2095,7 +2156,7 @@ pub(super) fn accum_array_result_any(
 }
 
 /// `makeArrayResultAny`: the array of the values of the state.
-pub(super) fn make_array_result_any(astate: &ArrayBuildStateAny) -> Result<Value> {
+pub(crate) fn make_array_result_any(astate: &ArrayBuildStateAny) -> Result<Value> {
     match astate {
         ArrayBuildStateAny::Scalar(scalarstate) => make_array_result(scalarstate),
         ArrayBuildStateAny::Array(arraystate) => make_array_result_arr(arraystate),
@@ -2205,7 +2266,7 @@ fn delimiter(typdelim: char) -> u8 {
 
 /// `construct_empty_array`: the array of no elements, which has no
 /// dimension.
-pub(super) fn construct_empty_array(elmtype: Oid) -> Value {
+pub(crate) fn construct_empty_array(elmtype: Oid) -> Value {
     form::encode(elmtype, &[], &[], false, std::iter::empty())
         .expect("an empty array is not too large")
 }

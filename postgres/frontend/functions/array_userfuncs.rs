@@ -41,7 +41,7 @@ use crate::functions::lsyscache::{
     lookup_type_cache, FmgrInfo, ARRAY_GT_OP, ARRAY_LT_OP, BTORDER_PROC,
     BT_GREATER_STRATEGY_NUMBER, INT4OID,
 };
-use crate::functions::{ports, set_ports, Port, SetPort};
+use crate::functions::{ports, Port};
 
 pub(super) const PORTS: &[Port] = ports![
     array_append,
@@ -59,8 +59,6 @@ pub(super) const PORTS: &[Port] = ports![
     array_sort_order,
     array_sort_order_nulls_first,
 ];
-
-pub(super) const SET_PORTS: &[SetPort] = set_ports![];
 
 /// `array_append`: the array of one dimension with the second argument
 /// after its last element. A NULL array counts as an empty array.
@@ -489,10 +487,9 @@ fn array_reverse(call: &Call<'_>) -> Result<Value> {
     // array_reverse_n. An item of the first dimension has `nelm` elements.
     let nitem = array.dims()[0] as usize;
     let nelm = array.nitems() / nitem;
+    let elements: Vec<ArrayElement<'_>> = array.iter().collect();
     construct_md_array_of(
-        (0..nitem)
-            .rev()
-            .flat_map(|item| (0..nelm).map(move |k| array.get(item * nelm + k))),
+        elements.chunks(nelm).rev().flatten().copied(),
         array.dims(),
         array.lbound(),
         array.elemtype(),
@@ -589,16 +586,12 @@ fn array_sort_internal(call: &Call<'_>, descending: bool, nulls_first: bool) -> 
     let nitem = dims[0] as usize;
     let nelm = array.nitems() / nitem;
     let mut values = Vec::with_capacity(nitem);
-    for item in 0..nitem {
+    let elements: Vec<ArrayElement<'_>> = array.iter().collect();
+    for item in elements.chunks(nelm) {
         values.push(if ndim == 1 {
-            array.get(item).to_value()
+            item[0].to_value()
         } else {
-            construct_md_array_of(
-                (0..nelm).map(|k| array.get(item * nelm + k)),
-                &dims[1..],
-                &lbs[1..],
-                elmtyp,
-            )?
+            construct_md_array_of(item.iter().copied(), &dims[1..], &lbs[1..], elmtyp)?
         });
     }
     let order = sort.perform(&mut values)?;
