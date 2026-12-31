@@ -1,6 +1,7 @@
 use crate::ast::{
     self, Expr, FrameBound, FrameClause, FrameMode, ResolveType, SortOrder, SubqueryType,
 };
+use crate::dialect::WindowArgumentEvaluation;
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::{IdentRules, SqliteIdentRules};
 use crate::security::permission::{ColumnUse, RecordedPermissions};
@@ -349,6 +350,8 @@ pub enum JoinOrigin {
     Inner(TableInternalId),
     /// An ON or USING term from an outer join.
     Outer(TableInternalId),
+    /// A term from the subquery of a NOT EXISTS that became an anti-join.
+    Anti(TableInternalId),
 }
 
 impl JoinOrigin {
@@ -363,14 +366,14 @@ impl JoinOrigin {
     /// Get the right table of the JOIN.
     pub(crate) fn right_table(self) -> TableInternalId {
         match self {
-            Self::Inner(table) | Self::Outer(table) => table,
+            Self::Inner(table) | Self::Outer(table) | Self::Anti(table) => table,
         }
     }
 
     /// Get the right table only when the JOIN is outer.
     pub(super) fn outer_table(self) -> Option<TableInternalId> {
         match self {
-            Self::Inner(_) => None,
+            Self::Inner(_) | Self::Anti(_) => None,
             Self::Outer(table) => Some(table),
         }
     }
@@ -1342,6 +1345,10 @@ pub struct SelectPlan {
     /// Boxed because only queries with window functions have a window, and each move of a
     /// `SelectPlan` would copy its 152 bytes.
     pub(crate) window: Option<Box<Window>>,
+    /// The constant frame offsets of all windows that the query writes, also of one that no call
+    /// uses. We compute them only to see if they fail: `SELECT a FROM t WINDOW w AS (ROWS 1/0
+    /// PRECEDING)`.
+    pub(super) constant_frame_offsets: Vec<Expr>,
     /// Subqueries that appear in any part of the query apart from the FROM clause
     pub(crate) non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Estimated number of times this SELECT will be invoked by its parent scope.
@@ -3938,7 +3945,7 @@ impl JoinedTable {
             && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
     }
 
-    /// Creates a new TableReference for a subquery from a SelectPlan.
+    /// A TableReference for a subquery that the planner made, for example for a window.
     pub(super) fn new_subquery(
         identifier: String,
         plan: SelectPlan,
@@ -4141,16 +4148,40 @@ impl JoinedTable {
     /// Returns true if `term` can prove the predicate of a partial index on
     /// this table. A term can prove it only if it filters this table's rows.
     pub(super) fn where_term_can_prove_partial_index(&self, term: &WhereTerm) -> bool {
-        let Some(join_info) = &self.join_info else {
-            return !term.origin.is_outer_join();
-        };
-        if join_info.is_full_outer() {
-            return false;
+        if let Some(join_info) = &self.join_info {
+            if join_info.is_full_outer() {
+                return false;
+            }
+            if join_info.is_outer() {
+                return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+            }
         }
-        if join_info.is_outer() {
-            return term.origin.join_origin() == Some(JoinOrigin::Outer(self.internal_id));
+        self.is_filtered_by(term)
+    }
+
+    /// Whether the rows of this table for which `term` is not true cannot match. An outer join
+    /// to another table and a NOT EXISTS keep the rows of this table for which their terms are
+    /// not true.
+    pub(super) fn is_filtered_by(&self, term: &WhereTerm) -> bool {
+        match term.origin.join_origin() {
+            Some(JoinOrigin::Outer(table) | JoinOrigin::Anti(table)) => table == self.internal_id,
+            Some(JoinOrigin::Inner(_)) | None => true,
         }
-        true
+    }
+
+    /// Whether this is the inner table of a semi-join or an anti-join that runs as a nested
+    /// loop, so that it gives no rows of its own to the later loops. A hash anti-join gives them
+    /// the outer rows without a match, in a subroutine.
+    pub(super) fn is_nested_semi_or_anti_join(&self) -> bool {
+        let is_hash_anti_join = matches!(
+            &self.op,
+            Operation::HashJoin(join) if join.join_type == HashJoinType::LeftAnti
+        );
+        !is_hash_anti_join
+            && self
+                .join_info
+                .as_ref()
+                .is_some_and(|join_info| join_info.is_semi_or_anti())
     }
 
     /// Provided an index that may contain expression keys, remove any
@@ -4883,6 +4914,23 @@ pub struct Window {
 impl Window {
     const DEFAULT_SORT_ORDER: SortOrder = SortOrder::Asc;
 
+    /// The expressions of the window definition: its keys and its frame offsets. The arguments of
+    /// its functions are not here.
+    pub(super) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let Window {
+            partition_by,
+            order_by,
+            frame,
+            name: _,
+            deduplicated_partition_by_len: _,
+            functions: _,
+        } = self;
+        partition_by
+            .iter()
+            .chain(order_by.iter().map(|(expr, _, _)| expr))
+            .chain(frame.offsets())
+    }
+
     /// Build a `Window` from an inline `OVER (...)` AST node
     pub(super) fn new_unnamed(ast: &ast::Window, frame: Frame) -> Result<Self> {
         Ok(Window {
@@ -5042,6 +5090,7 @@ pub(super) fn validate_frame_clause(
         start: start_bound,
         end: end_bound,
         exclude: exclude.clone(),
+        ignored: None,
     }))
 }
 
@@ -5096,8 +5145,51 @@ pub struct Frame {
     /// apart anyway: like SQLite, any EXCLUDE clause — even NO OTHERS —
     /// switches the window to the slower path that recomputes each
     /// function over the whole frame per output row. Only `None` gets the
-    /// fast streaming path.
+    /// fast streaming path. A dialect's window also has `NoOthers` when its
+    /// frame start moves, and then we add and take out rows
+    /// (`emit_moving_frame`).
     pub(crate) exclude: Option<ast::FrameExclude>,
+    /// The frame that the user wrote, when the function ignores it but a bad offset in it is an
+    /// error: `lag(a) OVER (ORDER BY a ROWS -1 PRECEDING)` fails. The bounds above are then the
+    /// ones we picked ourselves.
+    pub(crate) ignored: Option<Box<Frame>>,
+}
+
+impl Frame {
+    /// The frame whose offsets we must compute and check.
+    pub(super) fn with_checked_offsets(&self) -> &Frame {
+        self.ignored.as_deref().unwrap_or(self)
+    }
+
+    /// Every offset that we compute, also when the function ignores the frame.
+    pub(super) fn offsets(&self) -> impl Iterator<Item = &ast::Expr> {
+        let frame = self.with_checked_offsets();
+        [&frame.start, &frame.end]
+            .into_iter()
+            .filter_map(FrameBound::offset)
+    }
+
+    /// Same as [Self::offsets], but you can change them.
+    pub(super) fn offsets_mut(&mut self) -> impl Iterator<Item = &mut ast::Expr> {
+        let Frame {
+            start,
+            end,
+            ignored,
+            ..
+        } = self;
+        let (start, end) = match ignored.as_deref_mut() {
+            Some(frame) => (&mut frame.start, &mut frame.end),
+            None => (start, end),
+        };
+        [start, end].into_iter().filter_map(FrameBound::offset_mut)
+    }
+
+    pub(crate) fn bound(&self, position: crate::dialect::FrameBoundPosition) -> &FrameBound {
+        match position {
+            crate::dialect::FrameBoundPosition::Start => &self.start,
+            crate::dialect::FrameBoundPosition::End => &self.end,
+        }
+    }
 }
 
 impl Default for Frame {
@@ -5107,6 +5199,7 @@ impl Default for Frame {
             start: FrameBound::UnboundedPreceding,
             end: FrameBound::CurrentRow,
             exclude: None,
+            ignored: None,
         }
     }
 }
@@ -5131,6 +5224,8 @@ pub(crate) struct WindowFunction {
     /// Later occurrences of the same call reuse this cached rewrite so they
     /// resolve to the same result register.
     pub(super) rewritten: Option<RewrittenWindowCall>,
+    /// When the arguments are computed. The dialect decides it.
+    pub(super) argument_evaluation: WindowArgumentEvaluation,
 }
 
 /// The rewritten form of a window function call, populated once `WindowFunction`
@@ -5156,6 +5251,11 @@ impl WindowFunction {
             .as_ref()
             .map(|r| &r.expr)
             .unwrap_or(&self.original_expr)
+    }
+
+    /// Whether the call computes its arguments only for the rows that the function reads.
+    pub(super) fn computes_arguments_when_read(&self) -> bool {
+        self.argument_evaluation == WindowArgumentEvaluation::WhenRead
     }
 }
 

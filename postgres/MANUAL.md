@@ -264,8 +264,9 @@ can use an index on `tenant`.
 Because of this, some things that PostgreSQL accepts are errors with
 SQLSTATE `0A000`:
 
-- A language other than `sql`, and a body written with `RETURN` or
-  `BEGIN ATOMIC`.
+- A language other than `sql` and `plpgsql`, and a body written with
+  `RETURN` or `BEGIN ATOMIC`. In `plpgsql`, only trigger functions are
+  supported (see the next section).
 - A body that is not one `SELECT` of one expression: one with `FROM`,
   several statements, or `INSERT`, `UPDATE` or `DELETE`.
 - A subquery in the body, such as `SELECT (SELECT max(id) FROM t)`. A body
@@ -380,6 +381,44 @@ caller.
 
 Functions are listed in `pg_proc`. Creating a function can be rolled back.
 
+### `CREATE FUNCTION ... LANGUAGE plpgsql` — define a trigger function
+
+```sql
+CREATE [ OR REPLACE ] FUNCTION name () RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$ BEGIN RETURN NEW; END $$
+```
+
+Defines a trigger function in PL/pgSQL. When the function is created,
+tursopg compiles its body with the PL/pgSQL compiler of PostgreSQL. A body
+that does not compile gets `0A000`, because the compiler gives the message
+of its error, but not its SQLSTATE. PostgreSQL gives the error of its
+compiler, such as `42601` for a syntax error. With `check_function_bodies`
+off, PostgreSQL does not compile the body and accepts the function. tursopg
+needs the compiled body, so it compiles the body also then.
+
+The body can only return `NEW`, `OLD` or `NULL`. tursopg cannot run a
+trigger function yet: `CREATE TRIGGER ... EXECUTE FUNCTION` is not
+supported. PostgreSQL refuses a call of a trigger function in SQL with
+`0A000` when the call runs, and refuses many uses of its result before that.
+tursopg refuses each call with `0A000` when it prepares the statement, also
+a call that does not run.
+
+These are errors with SQLSTATE `0A000`:
+
+- A function in `plpgsql` that does not return `trigger`, and
+  `RETURNS SETOF trigger`.
+- A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
+  statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+- `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
+- A function whose compilation looks up an object, such as a variable of a
+  type in a schema other than `pg_catalog` and `public`, or a result type
+  written with `%TYPE`.
+
+A trigger function is listed in `pg_proc`, with the language `plpgsql`.
+`DROP FUNCTION` and `CREATE OR REPLACE FUNCTION` work as they do for a
+function in SQL.
+
 ### `DROP FUNCTION` — remove a function
 
 ```sql
@@ -407,6 +446,58 @@ dropped, and a call of the other function then fails.
 
 `DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
 `0A000` while an object of another schema calls one of them.
+
+### `CREATE EXTENSION` — install an extension
+
+```sql
+CREATE EXTENSION [ IF NOT EXISTS ] name [ WITH ] [ SCHEMA schema ] [ VERSION version ] [ CASCADE ]
+```
+
+Installs an extension that this build has: `pgcrypto` and `uuid-ossp`. `pg_available_extensions()`
+lists them. The functions of an extension are not in `pg_proc`, and a call of one fails with
+`42883`, until `CREATE EXTENSION` makes them in the schema that the statement names, or else in
+the first schema of the search path. `pg_extension` lists the installed extensions, and the
+functions that an extension made have a `pg_depend` row of type `e` that names it.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+SELECT gen_random_bytes(8);
+```
+
+- `pgcrypto` makes `gen_random_bytes` and `gen_random_uuid`. `uuid-ossp` makes `uuid_nil`,
+  `uuid_ns_dns`, `uuid_ns_url`, `uuid_ns_oid`, `uuid_ns_x500` and `uuid_generate_v4`. The other
+  functions of these extensions are not made.
+- An extension that this build does not have fails with `0A000`, `extension "x" is not
+  available`.
+- Only the default version installs. A version that PostgreSQL installs and this build does not,
+  such as `pgcrypto` 1.3, fails with `0A000`. A version that PostgreSQL does not install fails with
+  `22023`. A name or a version that PostgreSQL refuses as invalid fails with `22023` and its detail.
+- Only a superuser installs an extension. PostgreSQL also lets a role with CREATE on the database
+  install a trusted extension.
+- `DROP SCHEMA` fails for a schema that has an extension, unless it has `CASCADE`. `DROP
+  FUNCTION` fails for a function of an extension, and `CREATE OR REPLACE FUNCTION` fails with
+  `0A000` for one.
+- A `CHECK` or `DEFAULT` of a domain that calls a function of an extension without the schema of
+  the function fails with `0A000`, because tursodb stores the text of a domain check. Write
+  `public.uuid_nil()`. A table, a generated column, an index and a policy keep the schema. A
+  default of a table fails the same way when an SQL function that it calls has a body with such
+  a call.
+- `COMMENT ON EXTENSION name IS 'text'` sets the comment of an installed extension, as `pg_dump`
+  writes it. `COMMENT ON EXTENSION plpgsql` fails with `0A000`.
+
+### `DROP EXTENSION` — remove an extension
+
+```sql
+DROP EXTENSION [ IF EXISTS ] name [, ...] [ CASCADE | RESTRICT ]
+```
+
+Removes the extension and the functions that it made. It fails with `2BP01` when a stored default
+or `CHECK` calls one of the functions, and the message names that object. `CASCADE` is accepted
+when nothing depends on the extension, and fails with `0A000` when something does: PostgreSQL
+drops the dependent default or `CHECK`, and tursodb does not. A default or `CHECK` that calls an
+SQL function whose body calls a function of the extension fails with `0A000` with or without
+`CASCADE`, where PostgreSQL drops the extension. `DROP EXTENSION plpgsql` fails with
+`0A000`. `DROP SCHEMA ... CASCADE` drops the extensions of the schema.
 
 ### `CREATE ROLE` — create a role
 

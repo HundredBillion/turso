@@ -15,8 +15,10 @@ use crate::functions::arrayfuncs::{
 use crate::functions::arrayutils::MAXDIM;
 use crate::functions::error::{
     ereport, Report, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
-    ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
+    ERRCODE_INVALID_ARGUMENT_FOR_NTILE, ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+    ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 use crate::functions::lsyscache::{
     existing_type_row, format_type_be, get_base_type_and_typmod, get_type_input_info,
@@ -32,14 +34,17 @@ use crate::namespace::acl::UsageCheck;
 use crate::typing::{Oid, TyperState};
 use turso_core::dialect::{
     AggregateState, CallContext, CallSite, DialectAggFunc, DialectArrayOps, DialectCompareFunc,
-    DialectScalarFunc, DialectTableFunc, IoCoercion, NodeOp, TableFuncRows,
+    DialectScalarFunc, DialectTableFunc, DialectWindowFunc, FrameBoundPosition, IoCoercion, NodeOp,
+    TableFuncRows,
 };
+use turso_core::function::WindowFunc;
 use turso_core::{ast, Connection, IOResult, LimboError, Register, Result, Value, ValueRef};
 use turso_pg_catalog::{PgAggregate, PgProc, PgType};
 use turso_pg_tz::FoundZone;
 
 use crate::catalog_session::CatalogSession;
 use crate::environment::{input_function_call, unsupported};
+use crate::function_catalog::{Function, NativeFunction};
 use crate::settings::PgSessionState;
 use crate::type_catalog::PgCatalog;
 use crate::typer::{session_search_path, PgTyper};
@@ -274,11 +279,18 @@ pub(crate) enum Code {
     },
     /// A function with a port of the kind that its row returns.
     Port(&'static PgProc, PortFn),
+    /// A window function that the engine runs.
+    Window(&'static PgProc, WindowFunc),
 }
 
 /// The code of the pg_proc row `function`, or the 0A000 error of a function that cannot run.
 pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
-    if catalog.sql_function(function).is_some() || crate::function_body::has_sql_source(function) {
+    match catalog.function(function) {
+        Some(Function::Sql(_)) => return Ok(Code::Sql),
+        Some(Function::Native(native)) => return native_code_of(native),
+        None => {}
+    }
+    if crate::function_body::has_sql_source(function) {
         return Ok(Code::Sql);
     }
     let Some(row) = PgProc::by_oid(function) else {
@@ -286,24 +298,42 @@ pub(crate) fn code_of(catalog: &PgCatalog, function: Oid) -> Result<Code> {
     };
     match row.prokind {
         'a' => aggregate_code_of(row),
-        // FIXME(pg-window): a window function needs the executor's window object. Core has
-        // none for dialect functions.
-        'w' => Err(not_supported_function(row)),
-        _ => {
-            let returns_record = row.prorettype == crate::functions::lsyscache::RECORDOID;
-            // Core runs a set-returning function in FROM, and name binding refuses it elsewhere.
-            // A one-row function runs in FROM, where its columns are the scan's columns.
-            let fits = |port: &PortFn| match port {
-                PortFn::Set(_) => row.proretset,
-                PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
-                PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
-                    !row.proretset && !returns_record
-                }
-            };
-            match crate::functions::port(function) {
-                Some(port) if fits(&port) => Ok(Code::Port(row, port)),
-                _ => Err(not_supported_function(row)),
-            }
+        'w' => match crate::functions::window_function(row) {
+            Some(window) => Ok(Code::Window(row, window)),
+            None => Err(not_supported_function(row)),
+        },
+        _ => match crate::functions::port(function) {
+            Some(port) if port_fits(row, &port) => Ok(Code::Port(row, port)),
+            _ => Err(not_supported_function(row)),
+        },
+    }
+}
+
+/// [code_of] for a function that an extension made. The code is the port that this build has
+/// for the member of the registry that the stored row matches.
+fn native_code_of(function: &NativeFunction) -> Result<Code> {
+    let Some(row) = function.code else {
+        return Err(unsupported(format!(
+            "function {} is not available in this build",
+            function.name
+        )));
+    };
+    match crate::functions::port_of_symbol(row.prosrc) {
+        Some(port) if port_fits(row, &port) => Ok(Code::Port(row, port)),
+        _ => Err(not_supported_function(row)),
+    }
+}
+
+/// Whether the port is of the kind that `row` returns.
+fn port_fits(row: &PgProc, port: &PortFn) -> bool {
+    let returns_record = row.prorettype == crate::functions::lsyscache::RECORDOID;
+    // Core runs a set-returning function in FROM, and name binding refuses it elsewhere.
+    // A one-row function runs in FROM, where its columns are the scan's columns.
+    match port {
+        PortFn::Set(_) => row.proretset,
+        PortFn::Row(_) | PortFn::BackendRow(_) => !row.proretset && returns_record,
+        PortFn::Scalar(_) | PortFn::Backend(_) | PortFn::Sequence(_) => {
+            !row.proretset && !returns_record
         }
     }
 }
@@ -359,7 +389,9 @@ pub(crate) fn scalar_code(
         // FIXME(pg-sql-functions): PostgreSQL inlines or runs an SQL function's body. Core has
         // no hook that takes the body of the chosen function.
         Code::Sql => Err(unsupported("a call of an SQL function is not supported")),
-        Code::Port(row, _) | Code::Aggregate { row, .. } => Err(not_supported_function(row)),
+        Code::Port(row, _) | Code::Window(row, _) | Code::Aggregate { row, .. } => {
+            Err(not_supported_function(row))
+        }
     }
 }
 
@@ -385,9 +417,9 @@ pub(crate) fn set_code(
         Code::Sql => Err(unsupported(
             "a call of an SQL function in FROM is not supported",
         )),
-        Code::Port(row, PortFn::Sequence(_)) | Code::Aggregate { row, .. } => {
-            Err(not_supported_function(row))
-        }
+        Code::Port(row, PortFn::Sequence(_))
+        | Code::Window(row, _)
+        | Code::Aggregate { row, .. } => Err(not_supported_function(row)),
     }
 }
 
@@ -716,10 +748,12 @@ impl SessionState for ImmutableSession {
 #[turso_macros::delegate(to = self.lookups)]
 impl CatalogLookup for ImmutableSession {}
 
-/// [turso_core::dialect::DialectTyper::agg_func] for `function`.
+/// [turso_core::dialect::DialectTyper::agg_func] for `function`. `moving` is true for a window
+/// frame whose start moves.
 pub(crate) fn aggregate_code(
     typer: &PgTyper,
     function: ast::FunctionId,
+    moving: bool,
 ) -> Result<Arc<dyn DialectAggFunc>> {
     match code_of(typer.catalog(), function.0)? {
         Code::Aggregate {
@@ -727,18 +761,44 @@ pub(crate) fn aggregate_code(
             transition,
             finish,
             ..
-        } => Ok(Arc::new(PgAggregateCode {
-            typer: typer.typer().clone(),
-            aggregate,
-            transition,
-            finish,
-        })),
-        Code::Sql | Code::Port(..) => {
+        } => {
+            let moving_parts = moving.then(|| AggregateParts::moving(aggregate)).flatten();
+            Ok(Arc::new(PgAggregateCode {
+                typer: typer.typer().clone(),
+                aggregate,
+                parts: moving_parts.unwrap_or(AggregateParts {
+                    transition,
+                    inverse: None,
+                    finish,
+                    transition_type: aggregate.aggtranstype,
+                    initial_value: aggregate.agginitval,
+                    final_extra: aggregate.aggfinalextra,
+                    final_modify: aggregate.aggfinalmodify,
+                }),
+            }))
+        }
+        Code::Sql | Code::Port(..) | Code::Window(..) => {
             panic!(
                 "a typed node names the aggregate {}, which is not one",
                 function.0
             )
         }
+    }
+}
+
+/// [turso_core::dialect::DialectTyper::window_func] for `function`.
+pub(crate) fn window_func(typer: &PgTyper, function: ast::FunctionId) -> Result<DialectWindowFunc> {
+    match code_of(typer.catalog(), function.0)? {
+        Code::Window(row, func) => Ok(DialectWindowFunc {
+            func,
+            // With a support function, as rank() has, the planner throws the frame away before
+            // anything checks it (`optimize_window_clauses`). lag and lead have none.
+            checks_ignored_frame: row.prosupport == 0,
+        }),
+        Code::Sql | Code::Port(..) | Code::Aggregate { .. } => panic!(
+            "a typed node names the window function {}, which is not one",
+            function.0
+        ),
     }
 }
 
@@ -749,8 +809,53 @@ struct PgAggregateCode {
     /// Example: the transition type of `max(mood_column)` is `anyenum`, which resolves to `mood`.
     typer: TyperState,
     aggregate: &'static PgAggregate,
+    parts: AggregateParts,
+}
+
+/// The functions and the state type that run an aggregate. Some aggregates have a second set for a
+/// window frame whose start moves (moving-aggregate mode). Example: `sum(int4)` normally keeps a
+/// bigint, and in such a frame it keeps the count and the sum, as in `{2,10}`.
+struct AggregateParts {
     transition: (&'static PgProc, PgFunction),
+    /// The inverse transition function, which takes a row out. Only in the second set.
+    inverse: Option<(&'static PgProc, PgFunction)>,
     finish: Option<(&'static PgProc, PgFunction)>,
+    transition_type: Oid,
+    initial_value: Option<&'static str>,
+    /// See aggfinalextra and aggfinalmodify in pg_aggregate.
+    final_extra: bool,
+    final_modify: char,
+}
+
+impl AggregateParts {
+    /// The second set of `aggregate`. None when it has no such set.
+    fn moving(aggregate: &'static PgAggregate) -> Option<Self> {
+        if aggregate.aggminvtransfn == 0 {
+            return None;
+        }
+        let port = |function: Oid| {
+            let row = PgProc::by_oid(function)
+                .unwrap_or_else(|| panic!("pg_aggregate names the function {function}"));
+            let port = crate::functions::implementation(function)
+                .unwrap_or_else(|| panic!("{} has no port", row.proname));
+            (row, port)
+        };
+        let transition = port(aggregate.aggmtransfn);
+        let inverse = port(aggregate.aggminvtransfn);
+        assert_eq!(
+            transition.0.proisstrict, inverse.0.proisstrict,
+            "strictness of aggregate's forward and inverse transition functions must match"
+        );
+        Some(Self {
+            transition,
+            inverse: Some(inverse),
+            finish: (aggregate.aggmfinalfn != 0).then(|| port(aggregate.aggmfinalfn)),
+            transition_type: aggregate.aggmtranstype,
+            initial_value: aggregate.aggminitval,
+            final_extra: aggregate.aggmfinalextra,
+            final_modify: aggregate.aggmfinalmodify,
+        })
+    }
 }
 
 impl std::fmt::Debug for PgAggregateCode {
@@ -764,11 +869,13 @@ impl std::fmt::Debug for PgAggregateCode {
 impl DialectAggFunc for PgAggregateCode {
     fn start(&self, context: &CallContext<'_>) -> Result<Box<dyn AggregateState>> {
         let argument_types: Vec<Oid> = context.site.arguments.iter().map(|ty| ty.ty.id.0).collect();
-        let transition_type = self
-            .typer
-            .resolve_aggregate_transtype(self.aggregate.aggfnoid, &argument_types)?;
+        let transition_type = self.typer.resolve_aggregate_transtype(
+            self.aggregate.aggfnoid,
+            self.parts.transition_type,
+            &argument_types,
+        )?;
         // The transition type's input function reads `agginitval`.
-        let value = match self.aggregate.agginitval {
+        let value = match self.parts.initial_value {
             None => Value::Null,
             Some(text) => {
                 let session = ConnectionSession::of_call(context)?;
@@ -784,15 +891,16 @@ impl DialectAggFunc for PgAggregateCode {
         let mut transition_arguments = vec![transition_type];
         transition_arguments.extend(&argument_types[direct..]);
         let mut final_arguments = vec![transition_type];
-        if self.aggregate.aggfinalextra {
+        if self.parts.final_extra {
             final_arguments.extend(&argument_types);
         } else {
             final_arguments.extend(&argument_types[..direct]);
         }
         let collation = context.site.input_collation.0;
         Ok(Box::new(PgAggregateState {
-            transition: self.transition,
-            finish: self.finish,
+            transition: self.parts.transition,
+            inverse: self.parts.inverse,
+            finish: self.parts.finish,
             transition_site: Site {
                 arg_types: transition_arguments,
                 return_type: transition_type,
@@ -806,25 +914,36 @@ impl DialectAggFunc for PgAggregateCode {
                 variadic: false,
             },
             is_internal: transition_type == INTERNALOID,
-            no_value: matches!(value, Value::Null),
+            final_reads_only: self.parts.final_modify == 'r',
+            initial_value: value.clone(),
             value,
+            rows: 0,
             internal: Mutex::new(None),
             arguments: Vec::new(),
         }))
+    }
+
+    fn removes_rows(&self) -> bool {
+        self.parts.inverse.is_some()
     }
 }
 
 /// The transition state of one aggregate call for one group.
 struct PgAggregateState {
     transition: (&'static PgProc, PgFunction),
+    inverse: Option<(&'static PgProc, PgFunction)>,
     finish: Option<(&'static PgProc, PgFunction)>,
     transition_site: Site,
     final_site: Site,
     /// The transition type is `internal`. The state is in `internal` and `value` stays NULL.
     is_internal: bool,
+    /// True when the final function does not change the state (aggfinalmodify `r`).
+    final_reads_only: bool,
+    initial_value: Value,
     value: Value,
-    /// No row set the value yet: the initial value is NULL and the transition has not run.
-    no_value: bool,
+    /// How many rows are in the value (transValueCount). A strict transition function skips a row
+    /// with a NULL argument, and that row does not count.
+    rows: u64,
     /// Only the statement's thread reads it. The lock makes the state `Sync`, as core needs.
     internal: Mutex<Internal>,
     /// Kept between rows to avoid an allocation per row.
@@ -851,6 +970,22 @@ impl PgAggregateState {
 }
 
 impl PgAggregateState {
+    /// Calls `port`, the transition function or its inverse, on the state and the row `args`.
+    fn transition(
+        &mut self,
+        context: &CallContext<'_>,
+        port: PgFunction,
+        args: &[Register],
+    ) -> Result<Value> {
+        self.arguments.clear();
+        self.arguments
+            .push(std::mem::replace(&mut self.value, Value::Null));
+        self.arguments
+            .extend(args.iter().map(|arg| arg.get_value().clone()));
+        let session = ConnectionSession::of_call(context)?;
+        self.call(port, &self.transition_site, &session)
+    }
+
     /// Calls `port` on `self.arguments` with the `internal` state.
     fn call(&self, port: PgFunction, site: &Site, session: &dyn Session) -> Result<Value> {
         let mut internal = self.internal.lock().unwrap();
@@ -872,35 +1007,102 @@ impl AggregateState for PgAggregateState {
             {
                 return Ok(());
             }
-            if self.no_value {
+            if self.rows == 0 && self.value_is_null() {
                 // The first non-NULL input becomes the value. CREATE AGGREGATE checks that the
                 // types are binary compatible in this case.
                 self.value = args[0].get_value().clone();
-                self.no_value = false;
+                self.rows = 1;
                 return Ok(());
             }
             if self.value_is_null() {
                 return Ok(());
             }
         }
-        self.arguments.clear();
-        self.arguments
-            .push(std::mem::replace(&mut self.value, Value::Null));
-        self.arguments
-            .extend(args.iter().map(|arg| arg.get_value().clone()));
-        let session = ConnectionSession::of_call(context)?;
-        let value = self.call(port, &self.transition_site, &session)?;
+        let value = self.transition(context, port, args)?;
         if !self.is_internal {
             self.value = value;
         }
-        self.no_value = false;
+        assert!(
+            self.inverse.is_none() || !self.value_is_null(),
+            "moving-aggregate transition function must not return null"
+        );
+        self.rows += 1;
         Ok(())
+    }
+
+    /// Port of `advance_windowaggregate_base` (nodeWindowAgg.c).
+    fn remove(&mut self, context: &CallContext<'_>, args: &[Register]) -> Result<bool> {
+        let (row, port) = self
+            .inverse
+            .expect("core takes a row out only when there is an inverse function");
+        let any_null = args
+            .iter()
+            .any(|arg| matches!(arg.get_value(), Value::Null));
+        if row.proisstrict && any_null {
+            return Ok(true);
+        }
+        assert!(self.rows > 0, "there is a row to take out");
+        assert!(
+            !self.value_is_null(),
+            "aggregate transition value is NULL before inverse transition"
+        );
+        if self.rows == 1 {
+            // This is the last row. The state must be as new, which can be NULL, and the inverse
+            // function never gives that. `sum(x)` of no rows is NULL, not 0.
+            self.value = self.initial_value.clone();
+            *self.internal.get_mut().unwrap() = None;
+            self.rows = 0;
+            return Ok(true);
+        }
+        let value = self.transition(context, port, args)?;
+        // NULL means that the function cannot take the row out. An internal state stays in
+        // `internal`, and the function gives any other value for it.
+        if matches!(value, Value::Null) {
+            return Ok(false);
+        }
+        if !self.is_internal {
+            self.value = value;
+        }
+        self.rows -= 1;
+        Ok(true)
     }
 
     /// Port of `finalize_aggregate` (nodeAgg.c).
     fn finish(&mut self, context: &CallContext<'_>, direct_args: &[Register]) -> Result<Value> {
+        self.final_value(context, direct_args, false)
+    }
+
+    /// Port of `finalize_windowaggregate` (nodeWindowAgg.c). Keeps the state, because the next
+    /// row needs it.
+    fn value(&mut self, context: &CallContext<'_>) -> Result<Value> {
+        // FIXME(pg-moving-aggregate): some final functions change the state. Then PostgreSQL uses
+        // the moving-aggregate functions or gives an error. We cannot get here: no normal built-in
+        // aggregate does that, and we do not have CREATE AGGREGATE.
+        assert!(
+            self.final_reads_only,
+            "the final function of an aggregate with an OVER clause only reads the state"
+        );
+        self.final_value(context, &[], true)
+    }
+}
+
+impl PgAggregateState {
+    /// Runs the final function. `keep` says if we still need the state after it.
+    fn final_value(
+        &mut self,
+        context: &CallContext<'_>,
+        direct_args: &[Register],
+        keep: bool,
+    ) -> Result<Value> {
+        let transition_value = |state: &mut Self| {
+            if keep {
+                state.value.clone()
+            } else {
+                std::mem::replace(&mut state.value, Value::Null)
+            }
+        };
         let Some((row, port)) = self.finish else {
-            return Ok(std::mem::replace(&mut self.value, Value::Null));
+            return Ok(transition_value(self));
         };
         // The final function gets the direct arguments after the transition value, then NULL for
         // each other argument, which only passes its type.
@@ -914,8 +1116,8 @@ impl AggregateState for PgAggregateState {
             return Ok(Value::Null);
         }
         self.arguments.clear();
-        self.arguments
-            .push(std::mem::replace(&mut self.value, Value::Null));
+        let value = transition_value(self);
+        self.arguments.push(value);
         self.arguments
             .extend(direct_args.iter().map(|arg| arg.get_value().clone()));
         self.arguments.extend((0..extra).map(|_| Value::Null));
@@ -963,18 +1165,52 @@ pub(crate) fn node_code(typer: &PgTyper, node: NodeOp) -> Result<Arc<dyn Dialect
             }
         }
         NodeOp::LimitOffsetCheck { clause: "LIMIT" } => Ok(Arc::new(RowCount {
-            negative: ereport(
+            least: 0,
+            too_small: ereport(
                 ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
                 "LIMIT must not be negative",
             ),
         })),
         NodeOp::LimitOffsetCheck { clause: "OFFSET" } => Ok(Arc::new(RowCount {
-            negative: ereport(
+            least: 0,
+            too_small: ereport(
                 ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
                 "OFFSET must not be negative",
             ),
         })),
         NodeOp::LimitOffsetCheck { clause } => unreachable!("{clause} has no count of rows"),
+        NodeOp::NthValueCount => Ok(Arc::new(RowCount {
+            least: 1,
+            too_small: ereport(
+                ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE,
+                "argument of nth_value must be greater than zero",
+            ),
+        })),
+        NodeOp::Ntile => Ok(Arc::new(Ntile)),
+        NodeOp::FrameOffset { mode, bound } => Ok(Arc::new(FrameOffset { mode, bound })),
+        NodeOp::RangeBound {
+            bound,
+            preceding,
+            order,
+            nulls,
+            key,
+            offset,
+        } => {
+            let descending = order == ast::SortOrder::Desc;
+            let function = typer.typer().in_range_function(key.0, offset.0)?;
+            Ok(Arc::new(RangeBound {
+                bound,
+                // The two flags that in_range takes. PRECEDING means subtract the offset. The
+                // start wants rows that are not smaller, and the end wants rows that are not
+                // larger. DESC turns both around. From update_frameheadpos and
+                // update_frametailpos.
+                sub: preceding != descending,
+                less: (bound == FrameBoundPosition::End) != descending,
+                // The default is NULLS LAST for ASC and NULLS FIRST for DESC.
+                nulls_first: nulls.map_or(descending, |nulls| nulls == ast::NullsOrder::First),
+                in_range: scalar_code(typer, ast::FunctionId(function))?,
+            }))
+        }
         NodeOp::Relabel { ty } => Ok(Arc::new(Int32Relabel(ty.0))),
         NodeOp::DomainNotNull { domain } => Ok(Arc::new(DomainTest {
             typer: typer.clone(),
@@ -1167,6 +1403,10 @@ impl DialectAggFunc for ArraySublink {
             state: Some(init_array_result_any(&session, self.input_type)?),
         }))
     }
+
+    fn removes_rows(&self) -> bool {
+        false
+    }
 }
 
 struct ArraySublinkState {
@@ -1196,7 +1436,15 @@ impl AggregateState for ArraySublinkState {
         Ok(())
     }
 
-    fn finish(&mut self, _context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {
+    fn remove(&mut self, _context: &CallContext<'_>, _args: &[Register]) -> Result<bool> {
+        unreachable!("an ARRAY sublink has no window")
+    }
+
+    fn finish(&mut self, context: &CallContext<'_>, _direct_args: &[Register]) -> Result<Value> {
+        self.value(context)
+    }
+
+    fn value(&mut self, _context: &CallContext<'_>) -> Result<Value> {
         make_array_result_any(
             self.state
                 .as_ref()
@@ -1205,19 +1453,130 @@ impl AggregateState for ArraySublinkState {
     }
 }
 
-/// Checks one LIMIT or OFFSET count, as nodeLimit.c does.
+/// Checks one LIMIT or OFFSET count, as nodeLimit.c does, or the n of `nth_value(x, n)`.
 #[derive(Debug)]
 struct RowCount {
-    negative: LimboError,
+    least: i64,
+    /// The error of a count below `least`.
+    too_small: LimboError,
 }
 
 impl DialectScalarFunc for RowCount {
     fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
         let count = args[0].get_value();
-        if !matches!(count, Value::Null) && datum::get_int64(count) < 0 {
-            return Err(self.negative.clone());
+        if !matches!(count, Value::Null) && datum::get_int64(count) < self.least {
+            return Err(self.too_small.clone());
         }
         Ok(count.clone())
+    }
+}
+
+/// `window_ntile` (windowfuncs.c). The C function counts the rows of each bucket. This one gets the
+/// position of the row and computes the bucket from it.
+#[derive(Debug)]
+struct Ntile;
+
+impl DialectScalarFunc for Ntile {
+    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let [buckets, rows, position] = args else {
+            unreachable!("the engine gives n, the number of rows and the position");
+        };
+        // The SQL standard says that ntile(NULL) is NULL.
+        if matches!(buckets.get_value(), Value::Null) {
+            return Ok(Value::Null);
+        }
+        let buckets = i64::from(datum::get_int32(buckets.get_value()));
+        // The SQL standard says that 0 or less is an error.
+        if buckets <= 0 {
+            return Err(ereport(
+                ERRCODE_INVALID_ARGUMENT_FOR_NTILE,
+                "argument of ntile must be greater than zero",
+            ));
+        }
+        let rows = datum::get_int64(rows.get_value());
+        let position = datum::get_int64(position.get_value());
+        let size = rows / buckets;
+        // When the rows do not split evenly, the first buckets get one more row.
+        let larger_buckets = rows % buckets;
+        let rows_in_larger = larger_buckets * (size + 1);
+        let bucket = if position < rows_in_larger {
+            position / (size + 1)
+        } else {
+            larger_buckets + (position - rows_in_larger) / size
+        };
+        Ok(datum::int64(bucket + 1))
+    }
+}
+
+/// Checks a frame offset, as `calculate_frame_offsets` does (nodeWindowAgg.c). Example: `ROWS
+/// NULL PRECEDING` fails with 22004.
+#[derive(Debug)]
+struct FrameOffset {
+    mode: ast::FrameMode,
+    bound: FrameBoundPosition,
+}
+
+impl DialectScalarFunc for FrameOffset {
+    fn call(&self, _context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let offset = args[0].get_value();
+        let bound = match self.bound {
+            FrameBoundPosition::Start => "starting",
+            FrameBoundPosition::End => "ending",
+        };
+        if matches!(offset, Value::Null) {
+            return Err(ereport(
+                ERRCODE_NULL_VALUE_NOT_ALLOWED,
+                format!("frame {bound} offset must not be null"),
+            ));
+        }
+        // in_range checks RANGE offsets, so check only ROWS and GROUPS here.
+        if self.mode != ast::FrameMode::Range && datum::get_int64(offset) < 0 {
+            return Err(ereport(
+                ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+                format!("frame {bound} offset must not be negative"),
+            ));
+        }
+        Ok(offset.clone())
+    }
+}
+
+/// Is a row inside a RANGE bound? This is what `update_frameheadpos` and `update_frametailpos` do
+/// for each row (nodeWindowAgg.c).
+#[derive(Debug)]
+struct RangeBound {
+    bound: FrameBoundPosition,
+    sub: bool,
+    less: bool,
+    nulls_first: bool,
+    /// The in_range function for these two types.
+    in_range: Arc<dyn DialectScalarFunc>,
+}
+
+impl DialectScalarFunc for RangeBound {
+    fn call(&self, context: &CallContext<'_>, args: &[Register]) -> Result<Value> {
+        let [row, current, offset] = args else {
+            unreachable!("the engine gives the row, the current row and the offset");
+        };
+        let row_is_null = matches!(row.get_value(), Value::Null);
+        let current_is_null = matches!(current.get_value(), Value::Null);
+        if row_is_null || current_is_null {
+            // One of the values is NULL. NULLS FIRST or NULLS LAST decides which comes first.
+            return Ok(datum::bool(match (self.bound, self.nulls_first) {
+                (FrameBoundPosition::Start, true) => !row_is_null || current_is_null,
+                (FrameBoundPosition::Start, false) => row_is_null || !current_is_null,
+                (FrameBoundPosition::End, true) => row_is_null,
+                (FrameBoundPosition::End, false) => current_is_null,
+            }));
+        }
+        let arguments = [
+            row.get_value().clone(),
+            current.get_value().clone(),
+            offset.get_value().clone(),
+            datum::bool(self.sub),
+            datum::bool(self.less),
+        ]
+        .map(Register::Value);
+        self.in_range.call(context, &arguments)
     }
 }
 

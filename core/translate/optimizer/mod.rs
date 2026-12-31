@@ -25,8 +25,7 @@ use crate::{
     namespace::NamespaceId,
     numeric::Numeric,
     schema::{
-        BTreeCharacteristics, BTreeTable, BoundIndexExpressions, Column, Index, IndexColumn,
-        Schema, Table, ROWID_SENTINEL,
+        BTreeCharacteristics, BTreeTable, Column, Index, IndexColumn, Schema, Table, ROWID_SENTINEL,
     },
     stats::STATS_TABLE,
     translate::{
@@ -97,6 +96,9 @@ mod lift_common_subexpressions;
 pub(crate) mod multi_index;
 pub(crate) mod order;
 pub(crate) mod unnest;
+mod untyped_nodes;
+
+pub(super) use untyped_nodes::debug_assert_no_untyped_nodes;
 
 #[derive(Debug, Default)]
 pub(super) struct AvailableIndexes {
@@ -717,6 +719,7 @@ pub(crate) fn optimize_plan(
     {
         program.release_registers(*start, *count);
     }
+    debug_assert_no_untyped_nodes(plan, resolver);
     // When debug tracing is enabled, print the optimized plan as a SQL string for debugging
     tracing::debug!(plan_sql = plan.to_string());
     Ok(())
@@ -913,6 +916,8 @@ fn transform_match_to_fts_match(
                     };
                     args.push(rhs.clone());
 
+                    // A typed statement has no `Expr::Like`.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     let func_call = Expr::FunctionCall {
                         name: Name::exact("fts_match".to_string()),
                         distinctness: None,
@@ -1477,6 +1482,8 @@ fn simplify_select_plan_form(plan: &mut SelectPlan, resolver: &Resolver) -> Resu
                     .select_limit_mut()
                     .expect("an EXISTS subquery is a SELECT");
                 if limit.is_none() {
+                    // `emit_limit_counter` accepts an untyped number.
+                    // ast-grep-ignore: no-untyped-node-after-typing
                     *limit = Some(Box::new(Expr::Literal(ast::Literal::Numeric(
                         "1".to_string(),
                     ))));
@@ -2296,6 +2303,7 @@ pub(super) fn write_set_plan(
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
+        constant_frame_offsets: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
@@ -3504,6 +3512,8 @@ fn plan_unmatched_right_rows(
                 || term.origin.join_origin().is_some()
                 || !available_tables.contains_all_set_bits_of(&term_tables)
             {
+                // `conditions` below leaves out consumed terms, so this is never emitted.
+                // ast-grep-ignore: no-untyped-node-after-typing
                 term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
                 term.consumed = true;
             }
@@ -4783,14 +4793,15 @@ impl Optimizable for ast::Expr {
             // runs for each row, to see what a volatile set_config() did before it.
             Expr::Typed(typed) => {
                 // A CaseTest or CoerceToDomainValue node gets its value from the node around it,
-                // and an aggregate from the rows. PostgreSQL never folds CoerceToDomain, so its
-                // checks fail only when a row needs the value.
+                // and an aggregate or a window call from the rows. PostgreSQL never folds
+                // CoerceToDomain, so its checks fail only when a row needs the value.
                 let mut constant = !matches!(
                     typed.as_ref(),
                     ast::Typed::CaseTest { .. }
                         | ast::Typed::CoerceToDomainValue { .. }
                         | ast::Typed::CoerceToDomain { .. }
                         | ast::Typed::Aggregate { .. }
+                        | ast::Typed::WindowFunc { .. }
                 ) && crate::translate::expr::typed_node_volatility(
                     typed,
                     resolver.catalog.typer(),
@@ -5029,12 +5040,6 @@ fn ephemeral_index_build(
         where_clause,
         resolver,
     );
-    // An automatic index has no key expression and no partial index WHERE
-    // clause. The prefilter is in Index::prefilter.
-    let bound = BoundIndexExpressions {
-        keys: ephemeral_columns.iter().map(|_| None).try_collect()?,
-        where_clause: None,
-    };
     let ephemeral_index = Index {
         name: Ident::internal(format!(
             "ephemeral_{}_{}",
@@ -5055,7 +5060,9 @@ fn ephemeral_index_build(
         index_method: None,
         on_conflict: None,
         constraint: None,
-        bound: Some(bound),
+        // An automatic index has no key expression and no partial index WHERE
+        // clause. The prefilter is in Index::prefilter.
+        bound: None,
     };
 
     Ok(ephemeral_index)

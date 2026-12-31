@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd,
-    ChangeColumn, CmdContext, DropColumn, DropOfColumnReason, NewOwner, Refusal, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
+    ChangeColumn, CmdContext, ConstraintIndexName, DropColumn, DropOfColumnReason, NewOwner,
+    Refusal, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, StoredNames, TableChange,
     TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
@@ -908,7 +908,7 @@ pub(super) fn translate_alter_table(
                 statement: input,
                 names: stored_names,
             };
-            rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?;
+            change_table_definition(&mut btree, resolver, database_id, &stored_change)?;
             let cmd_context = CmdContext::new(connection, resolver, database_id);
             resolver.catalog.dialect.catalog().emit(
                 program,
@@ -953,7 +953,7 @@ pub(super) fn translate_alter_table(
                     namespace: namespace.id,
                     table: btree.name.key(),
                     column_index: dropped_index,
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1209,7 +1209,7 @@ pub(super) fn translate_alter_table(
                 names: stored_names,
             };
             if let Some(read) =
-                rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)?
+                change_table_definition(&mut btree, resolver, database_id, &stored_change)?
             {
                 // Use the DEFAULT as a reload of the new text reads it, so that the schema
                 // binds the same expression now and after a reload.
@@ -1256,7 +1256,7 @@ pub(super) fn translate_alter_table(
                     column,
                     check_constraints: btree.check_constraints.to_vec(),
                     foreign_keys: btree.foreign_keys.to_vec(),
-                    dialect_sql: btree.dialect_sql.clone(),
+                    stored_definition: btree.stored_definition.clone(),
                 }),
             });
         }
@@ -1355,6 +1355,7 @@ pub(super) fn translate_alter_table(
                     written_new_name: new_name,
                     is_virtual: false,
                     indexes: &table_indexes,
+                    constraint_index_name: btree.constraint_index_name,
                     stored_old_name: &mangled_table_name,
                     stored_new_name: &mangled_new_name,
                     temp_triggers: &temp_triggers_to_rewrite,
@@ -1396,7 +1397,7 @@ pub(super) fn translate_alter_table(
 
             match body {
                 ast::AlterTableBody::AlterColumn { old, new } => {
-                    if btree.dialect_sql.is_some() {
+                    if btree.stored_definition.is_dialect_text() {
                         return Err(LimboError::NotSupported(
                             "ALTER COLUMN of a table that the dialect stores in its own syntax"
                                 .to_string(),
@@ -1945,23 +1946,21 @@ pub(super) fn translate_alter_table(
     Ok(())
 }
 
-/// Applies `change` to the stored text of `btree`. For dialect text, also parses the
-/// new text as a reopen would, and fails the statement if that fails.
-fn rewrite_stored_sql(
+/// Applies `change` to the definition that the catalog keeps for `btree`. When the
+/// catalog keeps one, also reads the new definition as a reopen would, and fails the
+/// statement if that fails.
+fn change_table_definition(
     btree: &mut BTreeTable,
     resolver: &Resolver,
     database_id: usize,
     change: &TableChange<'_>,
 ) -> Result<Option<BTreeTable>> {
     let dialect = resolver.catalog.dialect.as_ref();
-    btree.rewrite_dialect_sql(dialect, change)?;
-    let Some(sql) = &btree.dialect_sql else {
-        return Ok(None);
-    };
-    let read = resolver.with_schema(database_id, |schema| {
-        dialect.parse_table_sql(schema, sql, btree.root_page)
-    })?;
-    Ok(Some(read))
+    let catalog = dialect.catalog();
+    catalog.change_table_definition(dialect, btree, change)?;
+    resolver.with_schema(database_id, |schema| {
+        catalog.own_definition_as_loaded(dialect, schema, btree)
+    })
 }
 
 /// Translates `ALTER COLUMN ... SET/DROP DEFAULT` and `SET/DROP NOT NULL`. SET NOT NULL
@@ -2005,7 +2004,8 @@ fn translate_change_column(
         statement: &statement,
         names: stored_names,
     };
-    let Some(read) = rewrite_stored_sql(&mut btree, resolver, database_id, &stored_change)? else {
+    let Some(read) = change_table_definition(&mut btree, resolver, database_id, &stored_change)?
+    else {
         return Err(LimboError::NotSupported(
             "ALTER COLUMN of a table that has no stored text of the dialect".to_string(),
         ));
@@ -2054,7 +2054,7 @@ fn translate_change_column(
             column,
             check_constraints: btree.check_constraints.to_vec(),
             foreign_keys: btree.foreign_keys.to_vec(),
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2217,7 +2217,7 @@ fn translate_add_constraint(
         }
     }
     // The schema gets the constraints as a load of the new table SQL reads them
-    // (`Schema::handle_schema_row`). Then the schema does not change at the
+    // (`Catalog::add_stored_row`). Then the schema does not change at the
     // next load. The load parses the SQL and then resolves the types. When it
     // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
     // the rowid.
@@ -2226,14 +2226,12 @@ fn translate_add_constraint(
         statement: &statement,
         names: stored_names,
     };
-    btree.rewrite_dialect_sql(resolver.catalog.dialect.as_ref(), &stored_change)?;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let catalog = dialect.catalog();
+    catalog.change_table_definition(dialect, &mut btree, &stored_change)?;
     let stored_table_name = resolver.mangle_name(namespace, btree.name.as_str());
-    let table_sql = btree.stored_sql_as(&stored_table_name);
     let loaded = resolver.with_schema(database_id, |schema| {
-        resolver
-            .catalog
-            .dialect
-            .parse_table_sql(schema, &table_sql, btree.root_page)
+        catalog.table_as_loaded(dialect, schema, &btree, &stored_table_name)
     })?;
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
@@ -2266,7 +2264,7 @@ fn translate_add_constraint(
             foreign_keys: loaded.foreign_keys,
             check_constraints: loaded.check_constraints,
             automatic_index: automatic_index_data,
-            dialect_sql: btree.dialect_sql,
+            stored_definition: btree.stored_definition,
         }),
     });
     Ok(())
@@ -2317,11 +2315,10 @@ fn emit_unique_index_of_added_set(
     // load reads them. In that list, a PRIMARY KEY that becomes the rowid
     // because of its type is still a constraint.
     let stored_table_name = resolver.mangle_name(namespace, table.name.as_str());
-    let table_sql = table.stored_sql_as(&stored_table_name);
-    let loaded = resolver
-        .catalog
-        .dialect
-        .parse_table_sql(schema, &table_sql, table.root_page)?;
+    let dialect = resolver.catalog.dialect.as_ref();
+    let loaded = dialect
+        .catalog()
+        .table_as_loaded(dialect, schema, table, &stored_table_name)?;
     if loaded
         .unique_sets
         .iter()
@@ -2333,23 +2330,36 @@ fn emit_unique_index_of_added_set(
         );
     }
 
-    // SQLite numbers the automatic indexes of a table from 1, in the order
-    // of its UNIQUE and PRIMARY KEY constraints. The new constraint is the
-    // last one, so its index gets the next number.
     let mangled_table_name = resolver.mangle_name(namespace, &table.name.key());
-    let mut number = table_indexes
-        .iter()
-        .filter(|index| index.enforces_constraint())
-        .count()
-        + 1;
-    let row_name = |number: usize| {
-        format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+    // The name of the index in the schema, and its name for the catalog
+    // command, which writes the schema row.
+    let (index_name, automatic_index_name) = match table.constraint_index_name {
+        ConstraintIndexName::TableAndNumber => {
+            // SQLite numbers the automatic indexes of a table from 1, in the
+            // order of its UNIQUE and PRIMARY KEY constraints. The new
+            // constraint is the last one, so its index gets the next number.
+            let mut number = table_indexes
+                .iter()
+                .filter(|index| index.enforces_constraint())
+                .count()
+                + 1;
+            let row_name = |number: usize| {
+                format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{stored_table_name}_{number}")
+            };
+            while resolver.with_schema(namespace.database_id, |s| {
+                s.get_object_type(namespace.id, &row_name(number)).is_some()
+            }) {
+                number += 1;
+            }
+            (
+                row_name(number),
+                format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            )
+        }
+        ConstraintIndexName::OfConstraint => {
+            (set.index_name().to_owned(), set.index_name().to_owned())
+        }
     };
-    while resolver.with_schema(namespace.database_id, |s| {
-        s.get_object_type(namespace.id, &row_name(number)).is_some()
-    }) {
-        number += 1;
-    }
 
     let root_reg = program.alloc_register();
     program.emit_insn(Insn::CreateBtree {
@@ -2359,7 +2369,7 @@ fn emit_unique_index_of_added_set(
     });
     let index = Arc::new(Index::automatic_from_unique(
         table,
-        (row_name(number), 0),
+        (index_name, 0),
         columns,
         set.conflict_clause,
         &set.columns,
@@ -2380,7 +2390,7 @@ fn emit_unique_index_of_added_set(
     Ok((
         index,
         AutomaticIndex {
-            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+            name: automatic_index_name,
             root_reg,
         },
     ))
@@ -2725,7 +2735,7 @@ fn reject_change_of_indexed_column_order(
                 index_column.collation
                     != crate::translate::index::column_key_collation(
                         new_column,
-                        index_column.explicit_collation.as_ref(),
+                        index_column.explicit_collation(),
                         dialect.typer(Some(schema)),
                         Some(&resolver.catalog),
                     )?
@@ -3150,6 +3160,8 @@ fn translate_rename_virtual_table(
             written_new_name: new_name.as_str(),
             is_virtual: true,
             indexes: &[],
+            // A virtual table has no index of a constraint.
+            constraint_index_name: ConstraintIndexName::TableAndNumber,
             stored_old_name: &old_name_norm,
             stored_new_name: &new_name_norm,
             temp_triggers: &[],

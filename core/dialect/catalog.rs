@@ -3,7 +3,7 @@
 //! in-memory schema once the command is stored.
 
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
-use crate::dialect::{Dialect, SchemaStateRow};
+use crate::dialect::{ConstraintIndexName, Dialect, SchemaStateRow, TableChange};
 use crate::schema::{StoredBindFailure, UnbuiltViewsAndIndexes};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
@@ -119,6 +119,45 @@ pub trait Catalog: Send + Sync {
         table: &crate::schema::BTreeTable,
         expression: SchemaExpression<'_>,
     ) -> Option<ast::Expr>;
+
+    /// Applies `change` of `ALTER TABLE` to the definition that this catalog keeps for
+    /// `table` in the place of the engine's table
+    /// ([`crate::schema::BTreeTable::stored_definition`]). Nothing changes when the
+    /// catalog keeps none. `dialect` is the dialect of the database. It must not run SQL.
+    ///
+    /// The other parts of `table` have the change already: the table has its new name,
+    /// its new column or its new constraint. There is one exception. For
+    /// `ALTER COLUMN ... SET` or `DROP` of a `DEFAULT` or of `NOT NULL`, the caller reads
+    /// the changed column from the new definition
+    /// ([`Catalog::own_definition_as_loaded`]), so `table` still has the old column.
+    fn change_table_definition(
+        &self,
+        dialect: &dyn Dialect,
+        table: &mut BTreeTable,
+        change: &TableChange<'_>,
+    ) -> Result<()>;
+
+    /// `table` as a load reads the definition that this catalog keeps for it in the
+    /// place of the engine's table. None when the catalog keeps none: the engine's table
+    /// is then the definition. It must not run SQL.
+    fn own_definition_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+    ) -> Result<Option<BTreeTable>>;
+
+    /// `table` as a load reads what this catalog stores for it, when the catalog stores
+    /// the table under the name `stored_name`. A load can read fewer constraints than
+    /// `table` has: for example, it keeps only the first of two UNIQUE constraints with
+    /// the same columns. It must not run SQL.
+    fn table_as_loaded(
+        &self,
+        dialect: &dyn Dialect,
+        schema: &Schema,
+        table: &BTreeTable,
+        stored_name: &str,
+    ) -> Result<BTreeTable>;
 
     /// The tables that hold the rows of this catalog that a schema needs before its other
     /// tables are built, such as PostgreSQL's `pg_type` and `pg_enum` rows for
@@ -486,6 +525,8 @@ pub enum DependentObject {
 /// holds its root page.
 #[derive(Debug, Clone)]
 pub struct AutomaticIndex {
+    /// The name of the index in the schema of its namespace. Other catalog
+    /// commands, such as [DropTable], name the index in the same way.
     pub name: String,
     pub root_reg: usize,
 }
@@ -596,6 +637,8 @@ pub struct RenameTable<'a> {
     pub written_new_name: &'a str,
     pub is_virtual: bool,
     pub(crate) indexes: &'a [Arc<Index>],
+    /// How the table names the indexes of its constraints.
+    pub(crate) constraint_index_name: ConstraintIndexName,
     pub(crate) stored_old_name: &'a str,
     pub(crate) stored_new_name: &'a str,
     pub temp_triggers: &'a [TempTriggerOfRenamedTable],
@@ -603,9 +646,15 @@ pub struct RenameTable<'a> {
 }
 
 impl<'a> RenameTable<'a> {
-    /// The old and the new name of each automatic index of the table.
+    /// The old and the new name of each automatic index of the table. An
+    /// index with the name of its constraint keeps its name, so a table with
+    /// such indexes has none.
     pub fn renamed_automatic_indexes(&self) -> impl Iterator<Item = (&'a str, String)> + '_ {
-        self.indexes.iter().filter_map(|index| {
+        let follows_table = self.constraint_index_name == ConstraintIndexName::TableAndNumber;
+        self.indexes.iter().filter_map(move |index| {
+            if !follows_table {
+                return None;
+            }
             let new_name = renamed_automatic_index_name(
                 index.name.as_str(),
                 self.stored_old_name,

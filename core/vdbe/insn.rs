@@ -13,6 +13,7 @@ use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
 use crate::ast::{Name, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::schema::stored_text::StoredDefinition;
 use crate::{
     schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, Sequence, UniqueSet},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
@@ -338,8 +339,9 @@ pub struct DropColumnData {
     pub(crate) namespace: NamespaceId,
     pub table: String,
     pub(crate) column_index: usize,
-    /// The dialect's stored text without the column ([`crate::schema::BTreeTable::dialect_sql`]).
-    pub(crate) dialect_sql: Option<Arc<str>>,
+    /// What the dialect stores for the table without the column
+    /// ([`crate::schema::BTreeTable::stored_definition`]).
+    pub(crate) stored_definition: StoredDefinition,
 }
 
 /// Data for SetColumn instruction (boxed to keep Insn small).
@@ -353,8 +355,9 @@ pub struct SetColumnData {
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
-    /// The dialect's stored text with the column ([`crate::schema::BTreeTable::dialect_sql`]).
-    pub(crate) dialect_sql: Option<Arc<str>>,
+    /// What the dialect stores for the table with the column
+    /// ([`crate::schema::BTreeTable::stored_definition`]).
+    pub(crate) stored_definition: StoredDefinition,
 }
 
 /// Data for AddConstraint instruction (boxed to keep Insn small).
@@ -371,9 +374,9 @@ pub struct AddConstraintData {
     /// The automatic index of an added UNIQUE constraint, without its root
     /// page, and the register that has the root page.
     pub(crate) automatic_index: Option<(Arc<Index>, usize)>,
-    /// The dialect's stored text with the constraint
-    /// ([`crate::schema::BTreeTable::dialect_sql`]).
-    pub(crate) dialect_sql: Option<Arc<str>>,
+    /// What the dialect stores for the table with the constraint
+    /// ([`crate::schema::BTreeTable::stored_definition`]).
+    pub(crate) stored_definition: StoredDefinition,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
@@ -1451,6 +1454,10 @@ pub enum Insn {
         col: usize,
         delimiter: usize,
         func: AccumulatorFunc,
+        /// Set to 1 when a dialect aggregate cannot take the row out
+        /// ([crate::dialect::AggregateState::remove]). None for the engine's own functions,
+        /// which always can.
+        restart_reg: Option<NonZeroUsize>,
     },
 
     AggFinal {

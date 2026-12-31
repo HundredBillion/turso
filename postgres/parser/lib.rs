@@ -22,6 +22,7 @@ mod names;
 )]
 #[rustfmt::skip]
 pub mod pg_query;
+mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 mod recursion;
@@ -30,6 +31,7 @@ use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
+pub mod extension_stmt;
 mod stored_index;
 mod stored_table;
 pub mod translator;

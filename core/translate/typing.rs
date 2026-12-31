@@ -82,6 +82,13 @@ impl TyperHandle {
         }
     }
 
+    /// Calls `check` in a typed statement.
+    pub(super) fn when_typed(&self, check: impl FnOnce()) {
+        if self.0.is_some() {
+            check();
+        }
+    }
+
     /// Calls [StatementTypingState::keep_written_calls].
     pub(super) fn keep_written_calls(&self) {
         if let Some(typing) = &self.0 {
@@ -94,6 +101,18 @@ impl TyperHandle {
         match &self.0 {
             Some(typing) => typing.written_calls(),
             None => Vec::new(),
+        }
+    }
+
+    /// Calls [StatementTypingState::type_node]. Does nothing without a typer.
+    pub(super) fn type_node(
+        &self,
+        node: &mut Expr,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.type_node(node, tables),
+            None => Ok(()),
         }
     }
 
@@ -606,6 +625,20 @@ impl StatementTypingState {
         self.typer
             .borrow_mut()
             .resolve_call(call, &self.bound_names(tables))
+    }
+
+    /// Calls [StatementTyper::window_frame] and makes sure that each offset got a type.
+    pub(super) fn window_frame(
+        &self,
+        frame: &mut ast::FrameClause,
+        order_by: &[&Expr],
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        self.typer
+            .borrow_mut()
+            .window_frame(frame, order_by, &self.bound_names(tables))?;
+        frame.offsets().for_each(assert_typed);
+        Ok(())
     }
 
     /// Calls [StatementTyper::finish_expr], then asserts that only typed nodes are left.

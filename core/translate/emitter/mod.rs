@@ -28,7 +28,7 @@ use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::ast::{
     self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
 };
-use crate::dialect::LimitOffsetEvaluation;
+use crate::dialect::{LimitOffsetEvaluation, NodeOp};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
@@ -38,6 +38,7 @@ use crate::schema::{
 use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
+use crate::translate::expr::translate_checked_count;
 use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::trigger_exec::{TriggerBodies, TriggerFactory};
@@ -2177,9 +2178,8 @@ pub(super) fn emit_typed_counters(
         Some(offset) => {
             let reg_offset = program.alloc_register();
             program.add_comment(program.offset(), "OFFSET counter");
-            crate::translate::expr::translate_row_count(
-                program, offset, "OFFSET", reg_offset, resolver,
-            )?;
+            let check = NodeOp::LimitOffsetCheck { clause: "OFFSET" };
+            translate_checked_count(program, None, offset, check, reg_offset, resolver)?;
             emit_default_for_null_count(program, reg_offset, 0);
             Some(reg_offset)
         }
@@ -2190,7 +2190,8 @@ pub(super) fn emit_typed_counters(
         emit_limit_counter(program, limit, reg_limit, resolver)?;
     } else {
         program.add_comment(program.offset(), "LIMIT counter");
-        crate::translate::expr::translate_row_count(program, limit, "LIMIT", reg_limit, resolver)?;
+        let check = NodeOp::LimitOffsetCheck { clause: "LIMIT" };
+        translate_checked_count(program, None, limit, check, reg_limit, resolver)?;
         match destination {
             // A scalar subquery stops after its first row, or after the second
             // when a second row is an error.
@@ -2527,7 +2528,7 @@ fn emit_check_constraint_bytecode(
         // expression's source text exactly as the user wrote it.
         let constraint_name = match (&check_constraint.name, &check_constraint.source) {
             (Some(name), _) => name.clone(),
-            (None, Some(source)) => crate::util::dequote(source),
+            (None, Some(source)) => crate::util::dequote(source).into_owned(),
             (None, None) => format!("{}", check_constraint.expr),
         };
 

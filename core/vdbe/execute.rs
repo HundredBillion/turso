@@ -1,11 +1,11 @@
 use crate::alloc::{
-    DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
+    DropSpareRoom, DynAllocator, DynBox, TryClone, TursoAllocExt, TursoIteratorExt, TursoSliceExt,
     TursoTryWithCapacityExt, TursoVecExt,
 };
 use crate::cdc::TURSO_CDC_VERSION_TABLE_NAME;
 use crate::dialect::{DependentObject, ScalarFuncContext, StatementTimes};
 use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
-use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
+use crate::function::{AccumulatorFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
 use crate::mvcc::database::{
@@ -15,14 +15,11 @@ use crate::mvcc::MvccClock;
 use crate::namespace::{mangle_name, NamespaceId, NamespaceRef};
 use crate::numeric::Numeric;
 use crate::schema::alter_table::{
-    rename_identifiers, rewrite_check_expr_table_refs,
-    rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
-    rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
-    rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_select_table_refs, rewrite_trigger_table_refs, rewrite_view_sql_for_column_rename,
+    rename_identifiers, rewrite_check_expr_table_refs, rewrite_trigger_table_refs,
+    rewrite_view_for_table_rename, rewrite_view_sql_for_column_rename, table_qualifiers,
     RewrittenView,
 };
-use crate::schema::ident::{Ident, IdentRules};
+use crate::schema::ident::Ident;
 use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
@@ -39,6 +36,7 @@ use crate::storage::pager::{
 };
 use crate::storage::sqlite3_ondisk::{DatabaseHeader, PageSize, RawVersion};
 use crate::translate::collate::CollationSeq;
+use crate::translate::schema::sqlite_schema_alter_text::exec_alter_table_function;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_immutable_iter, compare_record, AsValueRef, Extendable,
@@ -49,9 +47,7 @@ use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitesp
 use crate::vdbe::affinity::{
     apply_numeric_affinity, real_to_i64, try_for_float, Affinity, NumericParseResult, ParsedNumber,
 };
-use crate::vdbe::hash_table::{
-    HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
-};
+use crate::vdbe::hash_table::{HashEntry, HashTable, HashTableConfig, DEFAULT_MEM_BUDGET};
 use crate::vdbe::insn::{
     AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram,
 };
@@ -60,7 +56,7 @@ use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
 use crate::vdbe::{
     record_column_type, registers_to_ref_values, DeferredSeekState, DialectArrayLoop, EndStatement,
-    OpHashBuildState, OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
+    OpHashProbeState, StepResult, TxnCleanup, VacuumOpState, WriteBaseline,
 };
 use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
@@ -151,7 +147,7 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, ForeignKeyClause, Name, QualifiedName};
+use crate::ast::{self, Name, QualifiedName};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -166,10 +162,10 @@ use crate::{
     function::JsonFunc, json, json::append_dbtype_as_jsonb, json::ensure_blob_arg_is_jsonb,
     json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
     json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
-    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
-    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
-    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
+    json::json_error_position, json::json_extract, json::json_object, json::json_patch,
+    json::json_quote, json::json_remove, json::json_text_from_agg_elements, json::json_type,
+    json::jsonb, json::jsonb_from_agg_elements, json::raw_jsonb_element_len, json::Conv,
+    json::OutputVariant, json::PathOperationMode, vdbe::value::sqlite_text_prefix,
 };
 
 use super::{Program, ProgramState, Register};
@@ -4153,10 +4149,13 @@ fn op_transaction_inner(
                 // does not return to the caller in the middle of built-in
                 // write opcodes. Turso can suspend there for async I/O, so a
                 // second writer would make reset/drop cleanup hard to get right.
+                // A statement does not count as a writer while its commit waits
+                // for I/O, but the commit must not get only a part of the
+                // changes of a second writer (see `Pager::is_committing`).
                 if statement_writes_db
                     && !conn.is_nested_stmt()
                     && !state.is_writing()
-                    && connection_is_writing
+                    && (connection_is_writing || (mv_store.is_none() && pager.is_committing()))
                 {
                     return Err(
                         LimboError::StatementsInProgress("cannot start a write statement").into(),
@@ -7614,7 +7613,8 @@ pub(crate) fn agg_payload_width(func: &AggFunc) -> Option<usize> {
 /// `take_first` is true, the caller does not use the payload again: a result
 /// that is the first payload value, as for MIN, MAX, group_concat and
 /// string_agg, moves out of the payload instead of being copied. A copy of a
-/// group_concat result copies each byte of the concatenation.
+/// group_concat result copies each byte of the concatenation. A JSON aggregate
+/// makes its result in the buffer of its first payload value.
 fn finalize_agg_payload(
     func: &AggFunc,
     payload: &mut [Value],
@@ -7688,7 +7688,16 @@ fn finalize_agg_payload(
             ) {
                 Value::build_text(String::new())
             } else {
-                first_payload_value(payload, take_first)
+                let mut result = first_payload_value(payload, take_first);
+                if let Value::Text(Text {
+                    value: std::borrow::Cow::Owned(text),
+                    ..
+                }) = &mut result
+                {
+                    // The text doubled its buffer each time that it was full.
+                    text.drop_spare_room();
+                }
+                result
             }
         }
         AggFunc::Mode => {
@@ -7743,32 +7752,29 @@ fn finalize_agg_payload(
             ));
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonGroupObject | AggFunc::JsonGroupArray => {
+            let Value::Blob(elements) = &mut payload[0] else {
+                unreachable!("a JSON aggregate collects its elements in a blob")
+            };
+            if matches!(func, AggFunc::JsonGroupObject) && elements.is_empty() {
                 Value::Text(Text::json("{}".to_string()))
             } else {
-                json_from_raw_bytes_agg(data, false)?
+                json_text_from_agg_elements(elements, take_first)?
             }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonbGroupObject => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            if data.is_empty() {
+        AggFunc::JsonbGroupObject | AggFunc::JsonbGroupArray => {
+            let Value::Blob(elements) = first_payload_value(payload, take_first) else {
+                mark_unlikely();
+                return Err(LimboError::InternalError(
+                    "an earlier step used the elements of this JSON aggregate".to_string(),
+                ));
+            };
+            if matches!(func, AggFunc::JsonbGroupObject) && elements.is_empty() {
                 Value::Blob(json::jsonb::Jsonb::make_empty_obj(1)?.data())
             } else {
-                json_from_raw_bytes_agg(data, true)?
+                jsonb_from_agg_elements(elements)?
             }
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, false)?
-        }
-        #[cfg(feature = "json")]
-        AggFunc::JsonbGroupArray => {
-            let data = payload[0].to_blob().expect("Should be blob");
-            json_from_raw_bytes_agg(data, true)?
         }
     };
 
@@ -8454,7 +8460,7 @@ pub(super) fn op_agg_inverse(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
@@ -8463,6 +8469,7 @@ pub(super) fn op_agg_inverse(
             col,
             delimiter: _,
             func,
+            restart_reg,
         },
         insn
     );
@@ -8471,6 +8478,17 @@ pub(super) fn op_agg_inverse(
         return op_window_inverse(state, *acc_reg, *col, win_func);
     }
     let func = func.expect_agg();
+    if let AggFunc::Dialect(aggregate) = func {
+        let restart_reg = restart_reg.expect("a dialect aggregate can fail to take a row out");
+        return op_agg_inverse_dialect(
+            state,
+            *acc_reg,
+            *col,
+            restart_reg.get(),
+            aggregate,
+            connection,
+        );
+    }
 
     // Run xInverse to undo a prior xStep when a row leaves the frame
     // from the left. min/max are handled separately using SQLite's
@@ -8486,6 +8504,40 @@ pub(super) fn op_agg_inverse(
     let payload = agg.payload_mut();
     inverse_agg_payload(func, arg, payload)?;
 
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// AggInverse for a dialect aggregate. When the aggregate cannot take the row out, sets
+/// `restart_reg` to 1.
+fn op_agg_inverse_dialect(
+    state: &mut ProgramState,
+    acc_reg: usize,
+    col: usize,
+    restart_reg: usize,
+    aggregate: &crate::dialect::DialectAggregate,
+    connection: &Arc<Connection>,
+) -> InsnResult {
+    let times = state.times_of_statement(connection);
+    let context = crate::dialect::CallContext {
+        site: &aggregate.site,
+        connection,
+        times,
+    };
+    // Take the state out, so that we can read the arguments while we change it.
+    let accumulator = std::mem::replace(
+        &mut *state.registers.write(acc_reg),
+        Register::Value(Value::Null),
+    );
+    let Register::Aggregate(AggContext::Dialect(mut group)) = accumulator else {
+        unreachable!("{accumulator:?} has no row to take out");
+    };
+    let args = &state.registers[col..col + aggregate.row_arguments()];
+    if group.0.remove(&context, args)? {
+        *state.registers.write(acc_reg) = Register::Aggregate(AggContext::Dialect(group));
+    } else {
+        state.registers.set_int(restart_reg, 1);
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -9206,39 +9258,49 @@ pub(super) fn op_agg_final(
     let func = func.expect_agg();
 
     if let AggFunc::Dialect(aggregate) = func {
-        crate::turso_assert_eq!(
-            acc_reg,
-            dest_reg,
-            "a dialect aggregate's state gives its value once"
-        );
         let times = state.times_of_statement(connection);
         let context = crate::dialect::CallContext {
             site: &aggregate.site,
             connection,
             times,
         };
-        let accumulator = std::mem::replace(
-            &mut *state.registers.write(acc_reg),
-            Register::Value(Value::Null),
-        );
-        let mut group = match accumulator {
-            Register::Aggregate(AggContext::Dialect(group)) => group.0,
-            // A group with no rows has the initial state.
-            Register::Value(Value::Null) => aggregate.func.start(&context)?,
-            other => unreachable!("{other:?} is not a dialect aggregate's state"),
-        };
-        let direct_args = match direct_args_reg {
-            Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
-            None => {
-                crate::turso_assert_eq!(
-                    aggregate.direct_count,
-                    0,
-                    "the direct arguments of an aggregate have registers"
-                );
-                &[]
+        let value = if matches!(insn, Insn::AggValue { .. }) {
+            // Do not take the state out. More rows can come after this value.
+            match &mut *state.registers.write(acc_reg) {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0.value(&context)?,
+                // No rows in the frame, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?.value(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
             }
+        } else {
+            crate::turso_assert_eq!(
+                acc_reg,
+                dest_reg,
+                "a dialect aggregate's state gives its value once"
+            );
+            let accumulator = std::mem::replace(
+                &mut *state.registers.write(acc_reg),
+                Register::Value(Value::Null),
+            );
+            let mut group = match accumulator {
+                Register::Aggregate(AggContext::Dialect(group)) => group.0,
+                // No rows in the group, so use a new state.
+                Register::Value(Value::Null) => aggregate.func.start(&context)?,
+                other => unreachable!("{other:?} is not a dialect aggregate's state"),
+            };
+            let direct_args = match direct_args_reg {
+                Some(first) => &state.registers[first.get()..first.get() + aggregate.direct_count],
+                None => {
+                    crate::turso_assert_eq!(
+                        aggregate.direct_count,
+                        0,
+                        "the direct arguments of an aggregate have registers"
+                    );
+                    &[]
+                }
+            };
+            group.finish(&context, direct_args)?
         };
-        let value = group.finish(&context, direct_args)?;
         value.check_length_limit()?;
         state.registers.set_value(dest_reg, value);
         state.pc += 1;
@@ -9757,24 +9819,6 @@ pub(super) fn op_rowset_test(
     }
 
     Ok(InsnFunctionStepResult::Step)
-}
-
-fn parse_schema_sql_for_alter(
-    dialect: &dyn crate::Dialect,
-    entry_type: &str,
-    root_page: i64,
-    sql: &str,
-) -> Result<Option<ast::Cmd>> {
-    if entry_type == "table" && root_page != 0 {
-        let stmt = dialect.parse_table_sql_ast(sql)?;
-        if !matches!(stmt, ast::Stmt::CreateTable { .. }) {
-            return Err(LimboError::Corrupt(
-                "storage-backed table schema is not CREATE TABLE".to_string(),
-            ));
-        }
-        return Ok(Some(ast::Cmd::Stmt(stmt)));
-    }
-    dialect.parse_internal(sql).map(|(cmd, _)| cmd)
 }
 
 /// Each arm is a tail call, so that this function needs no stack frame. The code of the other
@@ -10330,778 +10374,13 @@ fn op_other_function(
             },
         },
         crate::function::Func::AlterTable(alter_func) => {
-            let r#type = &state.registers[*start_reg].get_value().clone();
-            let Value::Text(entry_type) = r#type else {
-                panic!("sqlite_schema.type should be TEXT")
-            };
-
-            let Value::Text(name) = &state.registers[*start_reg + 1].get_value() else {
-                panic!("sqlite_schema.name should be TEXT")
-            };
-            let name = name.to_string();
-
-            let Value::Text(tbl_name) = &state.registers[*start_reg + 2].get_value() else {
-                panic!("sqlite_schema.tbl_name should be TEXT")
-            };
-            let tbl_name = tbl_name.to_string();
-
-            let Value::Numeric(Numeric::Integer(root_page)) =
-                &state.registers[*start_reg + 3].get_value().clone()
-            else {
-                panic!("sqlite_schema.root_page should be INTEGER")
-            };
-
-            let sql = &state.registers[*start_reg + 4].get_value().clone();
-
-            let (new_name, new_tbl_name, new_sql) = match alter_func {
-                AlterTableFunc::RenameTable => {
-                    let original_rename_from = {
-                        match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(rename_from) => rename_from,
-                            _ => panic!("rename_from parameter should be TEXT"),
-                        }
-                    };
-                    let rename_from =
-                        normalize_ident(connection.ident_rules(), original_rename_from.as_str());
-
-                    let original_rename_to = {
-                        match &state.registers[*start_reg + 6].get_value() {
-                            Value::Text(rename_to) => rename_to,
-                            _ => panic!("rename_to parameter should be TEXT"),
-                        }
-                    };
-                    let rename_to =
-                        normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces =
-                        connection.dialect().facts().schema.supports_namespaces;
-                    let row_namespace =
-                        crate::namespace::demangle_name(supports_namespaces, &name).0;
-
-                    // Only the renamed table's own automatic indexes embed its
-                    // name. Another table can share the prefix (`t` and `t_x`),
-                    // so its `sqlite_autoindex_t_x_1` must stay untouched.
-                    // The old name comes from the statement, so compare it
-                    // with the `name` and `tbl_name` columns without case,
-                    // as SQLite does (`tbl_name=%Q COLLATE nocase` in
-                    // alter.c). Like SQLite, store the new name as the
-                    // statement wrote it.
-                    let renamed_autoindex = if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &tbl_name,
-                        &rename_from,
-                    ) {
-                        crate::util::renamed_automatic_index_name(
-                            &normalize_ident(connection.ident_rules(), &name),
-                            &rename_from,
-                            original_rename_to.as_str(),
-                        )
-                    } else {
-                        None
-                    };
-                    let new_name = if let Some(index_name) = renamed_autoindex {
-                        index_name
-                    } else if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &name,
-                        &rename_from,
-                    ) {
-                        original_rename_to.to_string()
-                    } else {
-                        name
-                    };
-
-                    let new_tbl_name = if crate::schema::ident::same(
-                        connection.ident_rules(),
-                        &tbl_name,
-                        &rename_from,
-                    ) {
-                        original_rename_to.to_string()
-                    } else {
-                        tbl_name
-                    };
-
-                    let new_sql = 'sql: {
-                        let Value::Text(sql) = sql else {
-                            break 'sql None;
-                        };
-                        match rewrite_stored_sql_for_alter(
-                            connection,
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                            &crate::dialect::TableChange::RenameTable {
-                                from: original_rename_from.as_str(),
-                                to: original_rename_to.as_str(),
-                            },
-                        )? {
-                            crate::dialect::StoredRewrite::Text(sql) => break 'sql Some(sql),
-                            crate::dialect::StoredRewrite::Unchanged => break 'sql None,
-                            crate::dialect::StoredRewrite::ByEngine => {}
-                        }
-                        let cmd = parse_schema_sql_for_alter(
-                            connection.dialect().as_ref(),
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                        )?;
-                        let Some(ast::Cmd::Stmt(stmt)) = cmd else {
-                            return Err(LimboError::InternalError(
-                                "Unexpected command during ALTER TABLE RENAME processing"
-                                    .to_string(),
-                            )
-                            .into());
-                        };
-
-                        match stmt {
-                            ast::Stmt::CreateIndex {
-                                tbl_name,
-                                unique,
-                                if_not_exists,
-                                idx_name,
-                                columns,
-                                mut where_clause,
-                                using,
-                                with_clause,
-                            } => {
-                                if !crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.as_str(),
-                                    &rename_from,
-                                ) {
-                                    break 'sql None;
-                                }
-
-                                // Like SQLite, rename the table in column
-                                // references such as `t.b` in the WHERE of a
-                                // partial index. Else the index no longer binds.
-                                // Index expressions cannot have such references.
-                                if let Some(expr) = where_clause.as_deref_mut() {
-                                    rewrite_check_expr_table_refs(
-                                        connection.ident_rules(),
-                                        expr,
-                                        &rename_from,
-                                        &rename_to,
-                                    );
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateIndex {
-                                        tbl_name: ast::Name::exact(original_rename_to.to_string()),
-                                        unique,
-                                        if_not_exists,
-                                        idx_name,
-                                        columns,
-                                        where_clause,
-                                        using,
-                                        with_clause,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            ast::Stmt::CreateTable {
-                                tbl_name,
-                                temporary,
-                                if_not_exists,
-                                body,
-                            } => {
-                                let renames_this_table = crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                    &rename_from,
-                                );
-
-                                let ast::CreateTableBody::ColumnsAndConstraints {
-                                    mut columns,
-                                    mut constraints,
-                                    options,
-                                } = body
-                                else {
-                                    return Err(LimboError::InternalError(
-                                        "CREATE TABLE AS SELECT schemas cannot be altered"
-                                            .to_string(),
-                                    )
-                                    .into());
-                                };
-
-                                let mut any_change = false;
-
-                                // Rewrite FK targets in both paths
-                                for c in &mut constraints {
-                                    if let ast::TableConstraint::ForeignKey { clause, .. } =
-                                        &mut c.constraint
-                                    {
-                                        any_change |= rewrite_fk_parent_table_if_needed(
-                                            connection.ident_rules(),
-                                            clause,
-                                            &rename_from,
-                                            original_rename_to.as_str(),
-                                        );
-                                    }
-                                }
-                                for col in &mut columns {
-                                    any_change |= rewrite_inline_col_fk_target_if_needed(
-                                        connection.ident_rules(),
-                                        col,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
-
-                                // Rewrite table-qualified refs in CHECK constraints
-                                // (e.g. t1.a > 0 → t2.a > 0)
-                                if renames_this_table {
-                                    for c in &mut constraints {
-                                        if let ast::TableConstraint::Check {
-                                            ref mut expr,
-                                            ref mut source,
-                                        } = c.constraint
-                                        {
-                                            rewrite_check_expr_table_refs(
-                                                connection.ident_rules(),
-                                                expr,
-                                                &rename_from,
-                                                &rename_to,
-                                            );
-                                            // The captured source text no longer
-                                            // matches the rewritten expression.
-                                            *source = None;
-                                        }
-                                    }
-                                    for col in &mut columns {
-                                        for cc in &mut col.constraints {
-                                            if let ast::ColumnConstraint::Check {
-                                                ref mut expr,
-                                                ref mut source,
-                                            } = cc.constraint
-                                            {
-                                                rewrite_check_expr_table_refs(
-                                                    connection.ident_rules(),
-                                                    expr,
-                                                    &rename_from,
-                                                    &rename_to,
-                                                );
-                                                *source = None;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if renames_this_table {
-                                    // Rebuild with new table identifier so SQL persists the new name.
-                                    let new_stmt = ast::Stmt::CreateTable {
-                                        tbl_name: ast::QualifiedName {
-                                            namespace: None,
-                                            name: ast::Name::exact(original_rename_to.to_string()),
-                                            alias: None,
-                                        },
-                                        temporary,
-                                        if_not_exists,
-                                        body: ast::CreateTableBody::ColumnsAndConstraints {
-                                            columns,
-                                            constraints,
-                                            options,
-                                        },
-                                    };
-                                    Some(
-                                        connection
-                                            .dialect()
-                                            .format_rewritten_table_sql(&new_stmt)?,
-                                    )
-                                } else {
-                                    // Other tables: only emit if we actually changed their FK targets.
-                                    if !any_change {
-                                        break 'sql None;
-                                    }
-                                    let new_stmt = ast::Stmt::CreateTable {
-                                        tbl_name,
-                                        temporary,
-                                        if_not_exists,
-                                        body: ast::CreateTableBody::ColumnsAndConstraints {
-                                            columns,
-                                            constraints,
-                                            options,
-                                        },
-                                    };
-                                    Some(
-                                        connection
-                                            .dialect()
-                                            .format_rewritten_table_sql(&new_stmt)?,
-                                    )
-                                }
-                            }
-                            ast::Stmt::CreateVirtualTable(ast::CreateVirtualTable {
-                                tbl_name,
-                                if_not_exists,
-                                module_name,
-                                args,
-                            }) => {
-                                if !crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                    &rename_from,
-                                ) {
-                                    None
-                                } else {
-                                    let new_stmt =
-                                        ast::Stmt::CreateVirtualTable(ast::CreateVirtualTable {
-                                            tbl_name: ast::QualifiedName {
-                                                namespace: tbl_name.namespace,
-                                                name: ast::Name::exact(
-                                                    original_rename_to.to_string(),
-                                                ),
-                                                alias: None,
-                                            },
-                                            if_not_exists,
-                                            module_name,
-                                            args,
-                                        });
-                                    Some(new_stmt.to_string())
-                                }
-                            }
-                            ast::Stmt::CreateTrigger {
-                                temporary,
-                                if_not_exists,
-                                trigger_name,
-                                time,
-                                event,
-                                tbl_name: trigger_tbl_name,
-                                for_each_row,
-                                mut when_clause,
-                                mut commands,
-                            } => {
-                                // Rewrite ON table name if it matches the renamed table
-                                let new_trigger_tbl_name = if crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    trigger_tbl_name.name.as_str(),
-                                    &rename_from,
-                                ) {
-                                    ast::QualifiedName {
-                                        namespace: trigger_tbl_name.namespace,
-                                        name: ast::Name::exact(original_rename_to.to_string()),
-                                        alias: None,
-                                    }
-                                } else {
-                                    trigger_tbl_name
-                                };
-
-                                // The trigger's SQL names the table by its bare
-                                // name or with a qualifier, not by its stored
-                                // name. A bare name is the table only in a
-                                // trigger of the table's namespace.
-                                let (table_namespace, from) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    &rename_from,
-                                );
-                                let (_, to) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    original_rename_to.as_str(),
-                                );
-                                let qualifiers = connection
-                                    .with_schema(crate::MAIN_DB_ID, |schema| {
-                                        table_qualifiers(schema, table_namespace)
-                                    });
-                                rewrite_trigger_table_refs(
-                                    connection.ident_rules(),
-                                    when_clause.as_deref_mut(),
-                                    &mut commands,
-                                    from,
-                                    to,
-                                    row_namespace == table_namespace,
-                                    qualifiers.as_deref(),
-                                );
-
-                                Some(
-                                    ast::Stmt::CreateTrigger {
-                                        temporary,
-                                        if_not_exists,
-                                        trigger_name,
-                                        time,
-                                        event,
-                                        tbl_name: new_trigger_tbl_name,
-                                        for_each_row,
-                                        when_clause,
-                                        commands,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            view @ ast::Stmt::CreateView { .. } => {
-                                // The view text names the table as its own SQL
-                                // does: by its bare name, maybe with a qualifier.
-                                let (table_namespace, from) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    &rename_from,
-                                );
-                                let (_, to) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    original_rename_to.as_str(),
-                                );
-                                let qualifiers = connection
-                                    .with_schema(crate::MAIN_DB_ID, |schema| {
-                                        table_qualifiers(schema, table_namespace)
-                                    });
-                                rewrite_view_for_table_rename(
-                                    connection.ident_rules(),
-                                    view,
-                                    from,
-                                    to,
-                                    row_namespace == table_namespace,
-                                    qualifiers.as_deref(),
-                                )
-                                .map(|(new_sql, _)| new_sql)
-                            }
-                            _ => None,
-                        }
-                    };
-
-                    (new_name, new_tbl_name, new_sql)
-                }
-                AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {
-                    let original_table = {
-                        match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(table) => table,
-                            _ => panic!("table parameter should be TEXT"),
-                        }
-                    };
-                    let table = normalize_ident(connection.ident_rules(), original_table.as_str());
-
-                    let original_rename_from = {
-                        match &state.registers[*start_reg + 6].get_value() {
-                            Value::Text(rename_from) => rename_from,
-                            _ => panic!("rename_from parameter should be TEXT"),
-                        }
-                    };
-                    let rename_from =
-                        normalize_ident(connection.ident_rules(), original_rename_from.as_str());
-
-                    let column_def = {
-                        match &state.registers[*start_reg + 7].get_value() {
-                            Value::Text(column_def) => column_def.as_str(),
-                            _ => panic!("rename_to parameter should be TEXT"),
-                        }
-                    };
-
-                    let column_def = connection
-                        .dialect()
-                        .parse_internal_column_definition(column_def)?;
-
-                    let new_sql = 'sql: {
-                        let Value::Text(sql) = sql else {
-                            break 'sql None;
-                        };
-                        // ALTER COLUMN on PostgreSQL text fails before anything is stored.
-                        if matches!(alter_func, AlterTableFunc::RenameColumn) {
-                            match rewrite_stored_sql_for_alter(
-                                connection,
-                                entry_type.as_str(),
-                                *root_page,
-                                sql.as_str(),
-                                &crate::dialect::TableChange::RenameColumn {
-                                    table: original_table.as_str(),
-                                    from: original_rename_from.as_str(),
-                                    to: column_def.col_name.as_str(),
-                                },
-                            )? {
-                                crate::dialect::StoredRewrite::Text(sql) => break 'sql Some(sql),
-                                crate::dialect::StoredRewrite::Unchanged => break 'sql None,
-                                crate::dialect::StoredRewrite::ByEngine => {}
-                            }
-                        }
-                        let cmd = parse_schema_sql_for_alter(
-                            connection.dialect().as_ref(),
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                        )?;
-                        let Some(ast::Cmd::Stmt(stmt)) = cmd else {
-                            return Err(LimboError::InternalError(
-                                "Unexpected command during ALTER TABLE RENAME COLUMN processing"
-                                    .to_string(),
-                            )
-                            .into());
-                        };
-
-                        match stmt {
-                            ast::Stmt::CreateIndex {
-                                tbl_name,
-                                mut columns,
-                                unique,
-                                if_not_exists,
-                                idx_name,
-                                mut where_clause,
-                                using,
-                                mut with_clause,
-                            } => {
-                                if !crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    &table,
-                                    tbl_name.as_str(),
-                                ) {
-                                    break 'sql None;
-                                }
-
-                                for column in &mut columns {
-                                    rename_identifiers(
-                                        connection.ident_rules(),
-                                        column.expr.as_mut(),
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    );
-                                }
-
-                                if let Some(ref mut wc) = where_clause {
-                                    rename_identifiers(
-                                        connection.ident_rules(),
-                                        wc,
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    );
-                                }
-
-                                if let Some(using) = &using {
-                                    let syms = connection.syms.read();
-                                    let Some(index_method) = syms.index_methods.get(using.as_str())
-                                    else {
-                                        return Err(LimboError::InternalError(format!(
-                                            "index method {using} not found during ALTER TABLE RENAME COLUMN"
-                                        ))
-                                        .into());
-                                    };
-                                    index_method.rename_column_in_with_clause(
-                                        &mut with_clause,
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    )?;
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateIndex {
-                                        tbl_name,
-                                        columns,
-                                        unique,
-                                        if_not_exists,
-                                        idx_name,
-                                        where_clause,
-                                        using,
-                                        with_clause,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            ast::Stmt::CreateTable {
-                                tbl_name,
-                                body,
-                                temporary,
-                                if_not_exists,
-                            } => {
-                                let ast::CreateTableBody::ColumnsAndConstraints {
-                                    mut columns,
-                                    mut constraints,
-                                    options,
-                                } = body
-                                else {
-                                    return Err(LimboError::InternalError(
-                                        "CREATE TABLE AS SELECT schemas cannot be altered"
-                                            .to_string(),
-                                    )
-                                    .into());
-                                };
-
-                                if crate::schema::ident::same(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                    &table,
-                                ) {
-                                    // This is the table being altered - update its column
-                                    let Some(column) = columns.iter_mut().find(|column| {
-                                        crate::schema::ident::same(
-                                            connection.ident_rules(),
-                                            column.col_name.as_str(),
-                                            &rename_from,
-                                        )
-                                    }) else {
-                                        // MVCC/temp-schema rewrite can reach an already-updated
-                                        // CREATE TABLE SQL image for the target table. Treat that
-                                        // as idempotent and keep the existing SQL text.
-                                        break 'sql None;
-                                    };
-
-                                    match alter_func {
-                                        AlterTableFunc::AlterColumn => *column = column_def.clone(),
-                                        AlterTableFunc::RenameColumn => {
-                                            column.col_name = column_def.col_name.clone()
-                                        }
-                                        _ => unreachable!(),
-                                    }
-
-                                    // Update table-level constraints (PRIMARY KEY, UNIQUE, FOREIGN KEY)
-                                    for constraint in &mut constraints {
-                                        match &mut constraint.constraint {
-                                            ast::TableConstraint::PrimaryKey {
-                                                columns: pk_cols,
-                                                ..
-                                            } => {
-                                                for col in pk_cols {
-                                                    rename_identifiers(
-                                                        connection.ident_rules(),
-                                                        col.expr.as_mut(),
-                                                        &rename_from,
-                                                        column_def.col_name.as_str(),
-                                                    );
-                                                }
-                                            }
-                                            ast::TableConstraint::Unique {
-                                                columns: uniq_cols,
-                                                ..
-                                            } => {
-                                                for col in uniq_cols {
-                                                    rename_identifiers(
-                                                        connection.ident_rules(),
-                                                        col.expr.as_mut(),
-                                                        &rename_from,
-                                                        column_def.col_name.as_str(),
-                                                    );
-                                                }
-                                            }
-                                            ast::TableConstraint::ForeignKey {
-                                                columns: child_cols,
-                                                clause,
-                                                ..
-                                            } => {
-                                                // Update child columns in this table's FK definitions
-                                                for child_col in child_cols {
-                                                    if crate::schema::ident::same(
-                                                        connection.ident_rules(),
-                                                        child_col.col_name.as_str(),
-                                                        &rename_from,
-                                                    ) {
-                                                        child_col.col_name = Name::exact(
-                                                            column_def.col_name.as_str().to_owned(),
-                                                        );
-                                                    }
-                                                }
-                                                rewrite_fk_parent_cols_if_self_ref(
-                                                    connection.ident_rules(),
-                                                    clause,
-                                                    tbl_name.name.as_str(),
-                                                    &rename_from,
-                                                    column_def.col_name.as_str(),
-                                                );
-                                            }
-                                            ast::TableConstraint::Check {
-                                                ref mut expr,
-                                                ref mut source,
-                                            } => {
-                                                rename_identifiers(
-                                                    connection.ident_rules(),
-                                                    expr,
-                                                    &rename_from,
-                                                    column_def.col_name.as_str(),
-                                                );
-                                                *source = None;
-                                            }
-                                        }
-                                    }
-
-                                    for col in &mut columns {
-                                        rewrite_column_references_if_needed(
-                                            connection.ident_rules(),
-                                            col,
-                                            tbl_name.name.as_str(),
-                                            &rename_from,
-                                            column_def.col_name.as_str(),
-                                        )?;
-                                    }
-                                } else {
-                                    // This is a different table, check if it has FKs referencing the renamed column
-                                    let mut fk_updated = false;
-
-                                    for constraint in &mut constraints {
-                                        if let ast::TableConstraint::ForeignKey {
-                                            columns: _,
-                                            clause:
-                                                ForeignKeyClause {
-                                                    tbl_name,
-                                                    columns: parent_cols,
-                                                    ..
-                                                },
-                                            ..
-                                        } = &mut constraint.constraint
-                                        {
-                                            // Check if this FK references the table being altered
-                                            if crate::schema::ident::same(
-                                                connection.ident_rules(),
-                                                tbl_name.as_str(),
-                                                &table,
-                                            ) {
-                                                // Update parent column references if they match the renamed column
-                                                for parent_col in parent_cols {
-                                                    if crate::schema::ident::same(
-                                                        connection.ident_rules(),
-                                                        parent_col.col_name.as_str(),
-                                                        &rename_from,
-                                                    ) {
-                                                        parent_col.col_name = Name::exact(
-                                                            column_def.col_name.as_str().to_owned(),
-                                                        );
-                                                        fk_updated = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    for col in &mut columns {
-                                        if rewrite_column_level_fk_parent_columns_if_needed(
-                                            connection.ident_rules(),
-                                            col,
-                                            &table,
-                                            &rename_from,
-                                            column_def.col_name.as_str(),
-                                        ) {
-                                            fk_updated = true;
-                                        }
-                                    }
-
-                                    // Only return updated SQL if we actually changed something
-                                    if !fk_updated {
-                                        break 'sql None;
-                                    }
-                                }
-                                let new_stmt = ast::Stmt::CreateTable {
-                                    tbl_name,
-                                    body: ast::CreateTableBody::ColumnsAndConstraints {
-                                        columns,
-                                        constraints,
-                                        options,
-                                    },
-                                    temporary,
-                                    if_not_exists,
-                                };
-                                Some(connection.dialect().format_rewritten_table_sql(&new_stmt)?)
-                            }
-                            // Trigger SQL is rewritten by separate UPDATE statements
-                            // generated by alter.rs (via rewrite_trigger_sql_for_column_rename),
-                            // so we skip triggers here to avoid redundant work.
-                            _ => None,
-                        }
-                    };
-
-                    (name, tbl_name, new_sql)
-                }
-            };
-
-            state.registers.set_value(*dest, r#type.clone());
-            state.registers.set_text(*dest + 1, Text::from(new_name))?;
-            state
-                .registers
-                .set_text(*dest + 2, Text::from(new_tbl_name))?;
-            state.registers.set_int(*dest + 3, *root_page);
-
-            if let Some(new_sql) = new_sql {
-                state.registers.set_text(*dest + 4, Text::from(new_sql))?;
-            } else {
-                state.registers.set_value(*dest + 4, sql.clone());
-            }
+            exec_alter_table_function(
+                alter_func,
+                &mut state.registers,
+                *start_reg,
+                *dest,
+                connection,
+            )?;
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         crate::function::Func::Fts(fts_func) => {
@@ -11210,33 +10489,6 @@ impl Clock for StatementClock<'_> {
 }
 
 pub(super) type OpAttachState = crate::attach::AttachDatabaseState;
-
-/// Asks the dialect to apply `change` to a schema row's stored text. Only table and index
-/// rows can hold PostgreSQL text. Other rows hold SQLite text, which core changes itself.
-fn rewrite_stored_sql_for_alter(
-    connection: &Connection,
-    entry_type: &str,
-    root_page: i64,
-    sql: &str,
-    change: &crate::dialect::TableChange<'_>,
-) -> Result<crate::dialect::StoredRewrite> {
-    let dialect = connection.dialect();
-    if entry_type == "index" {
-        return dialect.rewrite_stored_index_sql(sql, change);
-    }
-    if entry_type != "table" || root_page == 0 {
-        return Ok(crate::dialect::StoredRewrite::ByEngine);
-    }
-    let rewrite = dialect.rewrite_stored_table_sql(sql, change)?;
-    if let crate::dialect::StoredRewrite::Text(text) = &rewrite {
-        // Parse the new text as a reopen would. If that fails, the statement fails and
-        // the row keeps its old text.
-        connection.with_schema(crate::MAIN_DB_ID, |schema| {
-            dialect.parse_table_sql(schema, text, root_page)
-        })?;
-    }
-    Ok(rewrite)
-}
 
 pub(super) fn op_sequence(
     _program: &Program,
@@ -11955,8 +11207,7 @@ fn write_table_row(
                     == Some(insert_key(&state.registers, *key_reg))
                 && {
                     let record = insert_record(&state.registers, *record_reg)?;
-                    crate::return_if_io!(cursor.record_payload())
-                        .is_some_and(|payload| payload == record.get_payload())
+                    crate::return_if_io!(cursor.payload_equals(record.get_payload()))
                 },
         );
     }
@@ -16527,6 +15778,7 @@ pub(super) fn op_rename_table(
     // The new name is as the statement wrote it.
     let mangled_to = crate::namespace::mangle_name(*namespace, to.as_str());
     let dialect = conn.dialect();
+    let constraint_index_name = dialect.facts().schema.constraint_index_name;
     let stored_change = crate::dialect::TableChange::RenameTable {
         from: &mangled_from,
         to: &mangled_to,
@@ -16546,12 +15798,14 @@ pub(super) fn op_rename_table(
                         &normalized_to,
                     );
                 }
-                if let Some(name) = crate::util::renamed_automatic_index_name(
-                    index.name.as_str(),
-                    &mangled_from,
-                    &mangled_to,
-                ) {
-                    index.name = Ident::with_rules(name, index.name.rules());
+                if constraint_index_name == crate::dialect::ConstraintIndexName::TableAndNumber {
+                    if let Some(name) = crate::util::renamed_automatic_index_name(
+                        index.name.as_str(),
+                        &mangled_from,
+                        &mangled_to,
+                    ) {
+                        index.name = Ident::with_rules(name, index.name.rules());
+                    }
                 }
             });
 
@@ -16608,7 +15862,11 @@ pub(super) fn op_rename_table(
                 // The name keeps the case that the statement gave the new
                 // name, as the schema row does.
                 btree.name = Ident::with_rules(to.clone(), btree.name.rules());
-                btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                dialect.catalog().change_table_definition(
+                    dialect.as_ref(),
+                    btree,
+                    &stored_change,
+                )?;
             }
             Table::Virtual(vtab) => {
                 Arc::make_mut(vtab).name.clone_from(&normalized_to);
@@ -16649,7 +15907,11 @@ pub(super) fn op_rename_table(
                         fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
                 }
-                child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_change)?;
+                dialect.catalog().change_table_definition(
+                    dialect.as_ref(),
+                    child_btree,
+                    &stored_change,
+                )?;
             }
         }
 
@@ -16838,68 +16100,6 @@ pub(super) fn op_rename_table(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Renames the table `normalized_from` to `to` in a view. In a database
-/// with namespaces, `unqualified_names_table` says whether the view is in
-/// the table's namespace, and `table_qualifiers` are the names of that
-/// namespace; without namespaces both are ignored.
-fn rewrite_view_for_table_rename(
-    rules: &dyn IdentRules,
-    view: ast::Stmt,
-    normalized_from: &str,
-    to: &str,
-    unqualified_names_table: bool,
-    table_qualifiers: Option<&[String]>,
-) -> Option<(String, ast::Select)> {
-    let ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        mut select,
-    } = view
-    else {
-        panic!("rewrite_view_for_table_rename called with a statement that is not CREATE VIEW");
-    };
-    let old_select = select.clone();
-    match table_qualifiers {
-        Some(qualifiers) => rewrite_select_namespace_table_refs(
-            rules,
-            &mut select,
-            normalized_from,
-            to,
-            unqualified_names_table,
-            qualifiers,
-        ),
-        None => rewrite_select_table_refs(rules, &mut select, normalized_from, to),
-    }
-    if select == old_select {
-        return None;
-    }
-    let new_sql = ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        select: select.clone(),
-    }
-    .to_string();
-    Some((new_sql, select))
-}
-
-/// The qualifiers that name `namespace` in the body of a view, or None when
-/// the database has no namespaces and any qualifier may name a table.
-fn table_qualifiers(schema: &Schema, namespace: NamespaceId) -> Option<Vec<String>> {
-    if !schema.supports_namespaces() {
-        return None;
-    }
-    let name = if namespace.is_root() {
-        Some("main")
-    } else {
-        schema.namespace_name(namespace)
-    };
-    Some(name.into_iter().map(str::to_string).collect())
-}
-
 pub(super) fn op_drop_column(
     _program: &Program,
     state: &mut ProgramState,
@@ -16913,7 +16113,7 @@ pub(super) fn op_drop_column(
         namespace,
         table,
         column_index,
-        dialect_sql,
+        stored_definition,
     } = data.as_ref();
 
     let conn = connection.clone();
@@ -16954,7 +16154,7 @@ pub(super) fn op_drop_column(
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
-                btree.dialect_sql.clone_from(dialect_sql);
+                btree.stored_definition.clone_from(stored_definition);
                 btree.columns_mut().remove(*column_index);
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
@@ -17108,7 +16308,7 @@ pub(super) fn op_set_column(
             &dialect,
             &conn.syms.read(),
             |btree, _| {
-                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.stored_definition.clone_from(&data.stored_definition);
                 let mut columns = btree.columns_mut();
                 if data.column_index == columns.len() {
                     columns.try_push(data.column.clone())?;
@@ -17291,14 +16491,13 @@ pub(super) fn op_alter_column(
                 }
                 match &new_column {
                     None => {
-                        btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
                         btree.columns_mut()[*column_index]
                             .name
                             .clone_from(&new_name);
                     }
                     Some(new_column) => {
                         turso_assert!(
-                            btree.dialect_sql.is_none(),
+                            !btree.stored_definition.is_dialect_text(),
                             "ALTER COLUMN is refused for a table whose text the dialect wrote"
                         );
                         btree.columns_mut()[*column_index] = new_column.clone();
@@ -17436,6 +16635,14 @@ pub(super) fn op_alter_column(
                     }
                 }
 
+                // The catalog gets the table when all its parts have the new name.
+                if new_column.is_none() {
+                    dialect.catalog().change_table_definition(
+                        dialect.as_ref(),
+                        btree,
+                        &stored_rename,
+                    )?;
+                }
                 Ok(())
             },
         )?;
@@ -17481,7 +16688,11 @@ pub(super) fn op_alter_column(
                 // The schema row of the child names the new column, so its text in memory
                 // does too.
                 if *rename {
-                    child_btree.rewrite_dialect_sql(dialect.as_ref(), &stored_rename)?;
+                    dialect.catalog().change_table_definition(
+                        dialect.as_ref(),
+                        child_btree,
+                        &stored_rename,
+                    )?;
                 }
             }
         }
@@ -17612,7 +16823,7 @@ pub(super) fn op_add_constraint(
             &dialect,
             &connection.syms.read(),
             |btree, _| {
-                btree.dialect_sql.clone_from(&data.dialect_sql);
+                btree.stored_definition.clone_from(&data.stored_definition);
                 btree.unique_sets = unique_sets;
                 btree.foreign_keys = foreign_keys;
                 btree.check_constraints = check_constraints;
@@ -18025,25 +17236,6 @@ pub(super) fn op_hash_build(
 ) -> InsnResult {
     load_insn!(HashBuild { data }, insn);
 
-    let mut op_state = match state.active_op_state.hash_build().take().filter(|s| {
-        s.hash_table_id == data.hash_table_id
-            && s.cursor_id == data.cursor_id
-            && s.key_start_reg == data.key_start_reg
-            && s.num_keys == data.num_keys
-    }) {
-        Some(op_state) => op_state,
-        None => OpHashBuildState {
-            values: crate::alloc::Vec::try_with_capacity_ext(data.num_keys + data.num_payload)?,
-            key_idx: 0,
-            payload_idx: 0,
-            rowid: None,
-            cursor_id: data.cursor_id,
-            hash_table_id: data.hash_table_id,
-            key_start_reg: data.key_start_reg,
-            num_keys: data.num_keys,
-        },
-    };
-
     // Create hash table if it doesn't exist yet
     let temp_store = connection.get_temp_store();
     // When temp_store=memory, disable the memory limit entirely to avoid spilling.
@@ -18070,46 +17262,19 @@ pub(super) fn op_hash_build(
         e.insert(HashTable::new(config, pager.io.clone())?);
     }
 
-    // Read pre-computed key values directly from registers
-    while op_state.key_idx < data.num_keys {
-        let i = op_state.key_idx;
-        let reg = &state.registers[data.key_start_reg + i];
-        let value = reg.get_value().clone();
-        // The resume state preallocates space for every key register before the loop starts.
-        op_state.values.push(value);
-        op_state.key_idx += 1;
-    }
-
-    // Read payload values from registers if provided
-    if let Some(payload_reg) = data.payload_start_reg {
-        while op_state.payload_idx < data.num_payload {
-            let i = op_state.payload_idx;
-            let reg = &state.registers[payload_reg + i];
-            let value = reg.get_value().clone();
-            // The resume state preallocates space for every payload register before the loop starts.
-            op_state.values.push(value);
-            op_state.payload_idx += 1;
-        }
-    }
-
-    // Get the rowid from the cursor
-    if op_state.rowid.is_none() {
-        let cursor = state.get_cursor(data.cursor_id);
-        let rowid_val = match cursor {
-            Cursor::BTree(..) | Cursor::Dyn(..) => {
-                let btree_cursor = cursor.as_btree_mut();
-                let rowid_opt = match btree_cursor.rowid() {
-                    Ok(IOResult::Done(v)) => v,
-                    Ok(IOResult::IO(io)) => {
-                        *state.active_op_state.hash_build() = Some(op_state);
-                        return Ok(state.suspend_on_io(io));
-                    }
-                    Err(e) => {
-                        *state.active_op_state.hash_build() = Some(op_state);
-                        return Err(e);
-                    }
-                };
-                rowid_opt.ok_or_else(|| {
+    // If the insert waits for I/O, this instruction runs again. Another statement
+    // of the connection can delete the row during the wait, and the cursor then
+    // moves to a different row. Thus the instruction keeps the rowid.
+    let kept_rowid = if state.active_op_state.is_idle() {
+        None
+    } else {
+        state.active_op_state.hash_build().take()
+    };
+    let rowid = match kept_rowid {
+        Some(rowid) => rowid,
+        None => match state.get_cursor(data.cursor_id) {
+            cursor @ (Cursor::BTree(..) | Cursor::Dyn(..)) => {
+                return_if_io!(state, cursor.as_btree_mut().rowid()).ok_or_else(|| {
                     LimboError::InternalError("HashBuild: cursor has no rowid".to_string())
                 })?
             }
@@ -18119,25 +17284,22 @@ pub(super) fn op_hash_build(
                 )
                 .into());
             }
-        };
-        op_state.rowid = Some(rowid_val);
-    }
+        },
+    };
 
-    // Insert the rowid into the hash table
-    if let Some(ht) = hash_table_mut(&mut state.hash_tables, data.hash_table_id) {
-        let rowid = op_state.rowid.expect("rowid set");
-        let pending = PendingHashInsert {
-            values: std::mem::replace(&mut op_state.values, crate::alloc::vec![]),
-            rowid,
-        };
-        match ht.insert_pending(pending, Some(state.metrics.hash_join_mut()?))? {
-            HashInsertResult::Done => {}
-            HashInsertResult::IO { io, pending } => {
-                op_state.values = pending.values;
-                *state.active_op_state.hash_build() = Some(op_state);
-                return Ok(state.suspend_on_io(io));
-            }
-        }
+    // The registers do not change while the insert waits.
+    let keys = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let payload = match data.payload_start_reg {
+        Some(start) => &state.registers[start..start + data.num_payload],
+        None => &[],
+    };
+    let hash_table =
+        hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
+    let metrics = state.metrics.hash_join_mut()?;
+    let inserted = hash_table.insert_row(keys, payload, rowid, Some(metrics))?;
+    if let IOResult::IO(io) = inserted {
+        *state.active_op_state.hash_build() = Some(rowid);
+        return Ok(state.suspend_on_io(io));
     }
 
     state.active_op_state.clear();
@@ -18181,21 +17343,13 @@ pub(super) fn op_hash_distinct(
     let hash_table =
         hash_table_mut(&mut state.hash_tables, data.hash_table_id).expect("hash table exists");
 
-    // Stage the key values in a per-statement scratch Vec, which the refill
-    // reuses across rows.
-    refill_from_registers(
-        &mut state.distinct_key_values,
-        &state.registers,
-        data.key_start_reg,
-        data.num_keys,
-    )?;
-    let key_values = &mut state.distinct_key_values;
-
-    let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
-    key_refs.extend(key_values.iter().map(|v| v.as_ref()));
-    let inserted =
-        hash_table.insert_distinct(key_values, &key_refs, Some(state.metrics.hash_join_mut()?))?;
-    drop(key_refs);
+    let key_registers = &state.registers[data.key_start_reg..data.key_start_reg + data.num_keys];
+    let key: SmallVec<[ValueRef; 2]> = key_registers
+        .iter()
+        .map(|reg| reg.get_value().as_ref())
+        .collect();
+    let inserted = hash_table.insert_distinct(&key, Some(state.metrics.hash_join_mut()?))?;
+    drop(key);
     match inserted {
         IOResult::Done(inserted) => {
             state.pc = if inserted {
@@ -18242,10 +17396,9 @@ fn write_hash_payload_to_registers(
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
         let mut outputs = registers.write(dest_reg..dest_reg + num_payload);
-        let payload_values = entry.payload_values(num_keys);
-        for (i, value) in payload_values.iter().take(num_payload).enumerate() {
+        for (output, value) in outputs.iter_mut().zip(entry.payload(num_keys)) {
             // try_clone_value_from reuses the destination register's allocation.
-            outputs[i].try_clone_value_from(value)?;
+            output.try_clone_value_from(value)?;
         }
     }
     Ok(())
@@ -18324,7 +17477,7 @@ pub(super) fn op_hash_probe<C, P>(
                     _ => 0,
                 };
                 match hash_table.buffer_probe_row(
-                    probe_keys,
+                    &probe_keys,
                     probe_rowid,
                     Some(state.metrics.hash_join_mut()?),
                 )? {
@@ -18419,30 +17572,18 @@ fn read_probe_keys(
     let mut keys = hash_table_mut(&mut state.hash_tables, hash_table_id)
         .and_then(HashTable::take_probe_keys)
         .unwrap_or_else(|| crate::alloc::vec![]);
-    refill_from_registers(&mut keys, &state.registers, key_start_reg, num_keys)?;
-    Ok(keys)
-}
-
-/// Sets `values` to a copy of the values of the `count` registers from
-/// `start`, written over the values that are there. `try_clone_from` reuses
-/// the text or blob allocation of each old value, so a refill for each row
-/// allocates only when a value needs more room than the old one had.
-fn refill_from_registers(
-    values: &mut crate::alloc::Vec<Value>,
-    registers: &super::registers::Registers,
-    start: usize,
-    count: usize,
-) -> Result<()> {
-    values.truncate(count);
-    values.try_reserve_exact(count - values.len())?;
-    for i in 0..count {
-        let value = registers[start + i].get_value();
-        match values.get_mut(i) {
+    // `try_clone_from` reuses the text or blob allocation of each old value, so
+    // a probe allocates only when a value needs more room than the old one had.
+    keys.truncate(num_keys);
+    keys.try_reserve_exact(num_keys - keys.len())?;
+    for i in 0..num_keys {
+        let value = state.registers[key_start_reg + i].get_value();
+        match keys.get_mut(i) {
             Some(old) => old.try_clone_from(value)?,
-            None => values.push(value.try_clone()?),
+            None => keys.push(value.try_clone()?),
         }
     }
-    Ok(())
+    Ok(keys)
 }
 
 pub(super) fn op_hash_next(
@@ -20234,7 +19375,7 @@ mod tests {
         let mut ht = HashTable::new(config, io).unwrap();
 
         for i in 0..1024 {
-            match ht.insert_row(vec![Value::from_i64(i)], i, None).unwrap() {
+            match ht.insert_row(&[Value::from_i64(i)], &[], i, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO should complete synchronously"),
             }

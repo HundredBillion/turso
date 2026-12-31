@@ -144,6 +144,8 @@ macro_rules! define_walk_expr {
                                 }
                             }
                             ast::Expr::InList { lhs, rhs, .. } => {
+                                // The list can be long, so the stack grows only one time.
+                                stack.reserve_exact(rhs.len() + 1);
                                 for expr in rhs.$iter().rev() {
                                     stack.push(WalkItem::Expr(expr));
                                 }
@@ -564,12 +566,14 @@ fn typed_node_can_fail(typed: &ast::Typed, typer: &dyn crate::dialect::DialectTy
         // The body can be any expression. Inlining replaces this node before the planner asks.
         ast::Typed::InlinableCall { .. } => true,
         // A call fails for some values when its function is not leakproof.
+        // A call with OVER is a call too: for example ntile(0) fails.
         ast::Typed::Func { .. }
         | ast::Typed::Op { .. }
         | ast::Typed::DistinctFrom { .. }
         | ast::Typed::NullIf { .. }
         | ast::Typed::ScalarArrayOp { .. }
         | ast::Typed::Aggregate { .. }
+        | ast::Typed::WindowFunc { .. }
         | ast::Typed::MinMax { .. }
         | ast::Typed::RowCompare { .. } => typed
             .functions()
@@ -663,6 +667,17 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
     }
 }
 
+/// Whether `part` is equivalent to `expr` or to an expression in it.
+pub(in crate::translate) fn expr_contains(expr: &ast::Expr, part: &ast::Expr) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+        found |= exprs_are_equivalent(e, part);
+        Ok(WalkControl::Continue)
+    })
+    .expect("walking an expression cannot fail");
+    found
+}
+
 /// Whether the expression calls a function that `matches_function` accepts, or has a typed node
 /// that `matches_typed` accepts.
 pub(super) fn expr_contains_function(
@@ -738,6 +753,7 @@ pub(crate) fn typed_node_volatility(
         | ast::Typed::DistinctFrom { function, .. }
         | ast::Typed::NullIf { function, .. }
         | ast::Typed::Aggregate { function, .. }
+        | ast::Typed::WindowFunc { function, .. }
         | ast::Typed::ScalarArrayOp { function, .. }
         | ast::Typed::MinMax {
             compare: function, ..

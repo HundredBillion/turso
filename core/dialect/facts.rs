@@ -1,8 +1,9 @@
 //! The answers of a dialect that never change, such as "can a REAL be NaN?".
 
 use super::{
-    CompoundOrderByTerms, ForeignKeyColumnCountCheck, ForeignKeyOrder, LimitOffsetEvaluation,
-    UnchangedChildKeyCheck, UpdateClause,
+    CompoundOrderByTerms, ConstraintIndexName, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    FrameOffsetEvaluation, LimitOffsetEvaluation, UnchangedChildKeyCheck, UpdateClause,
+    WindowArgumentEvaluation,
 };
 use crate::namespace::NamespaceId;
 
@@ -70,6 +71,11 @@ pub struct NameFacts {
     /// Example: for `SELECT 1 FROM t WHERE sum(a) = nope`, SQLite reports the missing column
     /// `nope`. PostgreSQL reports the aggregate in WHERE, which comes first.
     pub binding_stops_at_first_error: bool,
+
+    /// Is a mistake in the WINDOW clause an error when no call uses the window? These fail in
+    /// PostgreSQL and work in SQLite: `SELECT a FROM t WINDOW w AS (ORDER BY nosuch)`, `WINDOW w
+    /// AS (), w AS ()`, and `WINDOW w AS (nosuch)`.
+    pub checks_window_clause: bool,
 }
 
 /// What the clauses of a SELECT and its subqueries do.
@@ -91,6 +97,14 @@ pub struct QueryFacts {
     /// Example: `SELECT a FROM t LIMIT -1` returns all rows in SQLite. PostgreSQL fails.
     pub limit_offset_evaluation: LimitOffsetEvaluation,
 
+    /// How to compute a frame offset, such as the 2 in `ROWS 2 PRECEDING`. PostgreSQL allows
+    /// `RANGE '1 day' PRECEDING` on a date. SQLite allows only numbers.
+    pub frame_offset_evaluation: FrameOffsetEvaluation,
+
+    /// When the arguments of a window function are computed. Example: with 0, 1 and 2 in `a`,
+    /// `last_value(1 / a) OVER ()` divides by zero only if it is computed for each row.
+    pub window_argument_evaluation: WindowArgumentEvaluation,
+
     /// Whether a subquery used as an expression, such as `x = (SELECT a FROM t)`, fails when it
     /// returns more than one row. PostgreSQL fails with 21000. SQLite uses the first row.
     pub rejects_scalar_subquery_with_several_rows: bool,
@@ -108,6 +122,14 @@ pub struct ValueFacts {
     /// it. Example: `SELECT abs(-9223372036854775808) FROM t` returns no rows in SQLite when `t`
     /// is empty. PostgreSQL computes constants when it plans the statement, and fails.
     pub evaluates_failing_constants_when_reached: bool,
+
+    /// Whether AND and OR compute their operands from left to right and stop only at an operand
+    /// that decides the result: FALSE for AND, and TRUE for OR. Example: for
+    /// `CASE WHEN x AND 1 / a > 0 THEN 1 END` with `x` NULL and `a` 0, PostgreSQL divides by zero
+    /// and fails. SQLite stops at the NULL, because the condition cannot be true. In a result
+    /// column, SQLite computes both operands. The first term of a WHERE clause that is not true
+    /// ends the clause in both.
+    pub and_or_stop_only_at_deciding_operand: bool,
 }
 
 /// When foreign keys are checked, and in which order they apply.
@@ -246,6 +268,12 @@ pub struct SchemaFacts {
     // FIXME(pg-schema-load): bind stored expressions last in every load. Then delete
     // `StoredBindFailure::of_load` and the `StoredExpressions` load step.
     pub binds_names_at_create: bool,
+
+    /// The name of the index of a PRIMARY KEY or UNIQUE constraint. The name is the link from
+    /// the constraint to the schema row that has the root page of its index. Example: for
+    /// `CREATE TABLE t (a text UNIQUE)`, the index is `sqlite_autoindex_t_1` in SQLite and
+    /// `t_a_key` in PostgreSQL.
+    pub constraint_index_name: ConstraintIndexName,
 }
 
 /// The answers of SQLite.
@@ -259,16 +287,20 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         row_id_names: &["_ROWID_", "ROWID", "OID"],
         parenthesized_join_names_row_ids: true,
         binding_stops_at_first_error: false,
+        checks_window_clause: false,
     },
     queries: QueryFacts {
         compound_order_by_terms: CompoundOrderByTerms::AnyArm,
         having_or_sort_aggregate_makes_query_grouped: false,
         limit_offset_evaluation: LimitOffsetEvaluation::MustBeInteger,
+        frame_offset_evaluation: FrameOffsetEvaluation::EachPartition,
+        window_argument_evaluation: WindowArgumentEvaluation::EachRow,
         rejects_scalar_subquery_with_several_rows: false,
     },
     values: ValueFacts {
         nan_is_a_value: false,
         evaluates_failing_constants_when_reached: true,
+        and_or_stop_only_at_deciding_operand: false,
     },
     foreign_keys: ForeignKeyFacts {
         enforced_by_default: false,
@@ -299,5 +331,6 @@ pub const SQLITE_FACTS: DialectFacts = DialectFacts {
         default_namespaces: &[],
         registers_engine_table_modules: true,
         binds_names_at_create: false,
+        constraint_index_name: ConstraintIndexName::TableAndNumber,
     },
 };

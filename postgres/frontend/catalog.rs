@@ -15,6 +15,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
 use turso_core::ast::{self, NullsOrder, SortOrder};
+use turso_core::schema::stored_text::StoredDefinition;
 use turso_core::schema::{ColumnTyping, ForeignKeyTargetProblem, RelationKind};
 use turso_core::{
     dialect::{
@@ -127,83 +128,6 @@ impl Dialect for PostgresDialect {
         Arc::new(turso_sqlite::SqliteDialect)
     }
 
-    fn parse_table_sql(&self, schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        self.read_stored_table(crate::schema_state::schema_state(schema), sql, root_page)
-    }
-
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<turso_core::ast::Stmt> {
-        // Schema rows written by internal SQLite paths (e.g. sqlite_sequence)
-        // carry no frontend marker and are plain SQLite SQL.
-        let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
-            return turso_core::dialect::parse_table_sql_ast(self, sql);
-        };
-
-        let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
-        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
-        let stmt = translator
-            .translate(&parse_result)
-            .map_err(sql_parse_error)?;
-        match stmt {
-            stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
-            _ => Err(sqlstate_error(
-                ERRCODE_INTERNAL_ERROR,
-                "expected CREATE TABLE statement",
-                None,
-            )),
-        }
-    }
-
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
-            return turso_core::dialect::table_sql_for_replay(self, sql);
-        };
-
-        let stmt = self.parse_table_sql_ast(sql)?;
-        let turso_core::ast::Stmt::CreateTable { tbl_name, .. } = stmt else {
-            unreachable!("parse_table_sql_ast returned a non-CREATE TABLE statement");
-        };
-        if tbl_name.namespace.is_none() {
-            return Ok(raw_sql.to_string());
-        }
-        // FIXME(pg-vacuum): a reopen refuses SQLite text for a table in a schema. Only VACUUM
-        // replays a table, and VACUUM is refused. Replaying the PostgreSQL text would fix it.
-        Err(sqlstate_error(
-            ERRCODE_FEATURE_NOT_SUPPORTED,
-            "replay of a schema-qualified table is not supported",
-            None,
-        ))
-    }
-
-    fn format_table_sql(
-        &self,
-        input: &str,
-        tbl_name: &turso_core::ast::QualifiedName,
-        _body: &turso_core::ast::CreateTableBody,
-    ) -> Result<String> {
-        let sql = turso_pg_parser::name_create_table(input, tbl_name.name.as_str())
-            .map_err(sql_parse_error)?;
-        Ok(encode_pg_schema_sql(&sql))
-    }
-
-    fn format_rewritten_table_sql(&self, stmt: &turso_core::ast::Stmt) -> Result<String> {
-        let turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } = stmt else {
-            return Err(LimboError::InternalError(
-                "format_rewritten_table_sql requires CREATE TABLE".to_string(),
-            ));
-        };
-        if is_engine_name_of_user_table(tbl_name.name.as_str()) {
-            // FIXME(pg-search-path): PostgreSQL stores the sequence of `DEFAULT nextval('s')`
-            // by oid. Stored text keeps the name, and a later open has no search_path. The session
-            // writes sequence oids into the text first, so a name that core bound is refused here.
-            return Err(sqlstate_error(
-                ERRCODE_FEATURE_NOT_SUPPORTED,
-                "a table definition that names a sequence without its schema is not supported",
-                None,
-            ));
-        }
-        turso_core::dialect::format_table_sql(tbl_name, body)
-    }
-
     fn qualify_calls_in_ddl(
         &self,
         statement: &str,
@@ -264,140 +188,6 @@ impl Dialect for PostgresDialect {
             .fold(statement.to_string(), |sql, (location, schema)| {
                 turso_pg_parser::qualify_name_at(&sql, location, schema)
             }))
-    }
-
-    fn rewrite_stored_table_sql(
-        &self,
-        sql: &str,
-        change: &TableChange<'_>,
-    ) -> Result<StoredRewrite> {
-        let Some(stored) = decode_stored_pg_schema_sql(sql) else {
-            let turso_core::ast::Stmt::CreateTable { tbl_name, .. } =
-                turso_core::dialect::parse_table_sql_ast(self, sql)?
-            else {
-                unreachable!("parse_table_sql_ast returned a non-CREATE TABLE statement");
-            };
-            reject_engine_text_of_user_table(tbl_name.name.as_str(), sql)?;
-            return Ok(StoredRewrite::ByEngine);
-        };
-        let rewritten = match *change {
-            TableChange::Alter {
-                names: StoredNames::Bound,
-                ..
-            } => {
-                // FIXME(pg-search-path): as in `format_rewritten_table_sql`, the stored text
-                // lacks the sequence's schema. PostgreSQL stores its oid.
-                return Err(sqlstate_error(
-                    ERRCODE_FEATURE_NOT_SUPPORTED,
-                    "ALTER TABLE with an expression that names a sequence without its schema \
-                     is not supported",
-                    None,
-                ));
-            }
-            // The session wrote `statement` with qualified user types, so the column goes into
-            // the stored text as it is.
-            TableChange::Alter {
-                statement,
-                names: StoredNames::AsWritten,
-            } => Some(turso_pg_parser::alter_stored_table(stored, statement)),
-            TableChange::RenameTable { from, to } => {
-                turso_pg_parser::rename_table_in_stored_table(stored, from, to).transpose()
-            }
-            TableChange::RenameColumn { table, from, to } => {
-                turso_pg_parser::rename_column_in_stored_table(stored, table, from, to).transpose()
-            }
-        };
-        let Some(rewritten) = rewritten.transpose().map_err(sql_parse_error)? else {
-            return Ok(StoredRewrite::Unchanged);
-        };
-        Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
-    }
-
-    fn format_index_sql(
-        &self,
-        index: &turso_core::dialect::CreateIndex<'_>,
-        engine_sql: String,
-        idx_name: &ast::Name,
-        tbl_name: &ast::Name,
-    ) -> Result<String> {
-        // FIXME(pg-catalog): an index with an expression, a COLLATE or a predicate keeps its
-        // statement text, because the PostgreSQL parser cannot read back core's printed form.
-        // A stored typed expression tree would replace both text forms.
-        let ast::Stmt::CreateIndex {
-            columns,
-            where_clause,
-            ..
-        } = index.statement
-        else {
-            unreachable!("the statement of a new index is CREATE INDEX");
-        };
-        if has_only_column_keys(columns, where_clause.as_deref()) {
-            return Ok(engine_sql);
-        }
-        let sql =
-            turso_pg_parser::name_stored_index(index.input, idx_name.as_str(), tbl_name.as_str())
-                .map_err(sql_parse_error)?;
-        Ok(encode_pg_schema_sql(&sql))
-    }
-
-    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
-        let Some(stored) = decode_stored_pg_schema_sql(sql) else {
-            let cmd = turso_core::dialect::parse_statement(self, sql)?;
-            if let Some(ast::Cmd::Stmt(ast::Stmt::CreateIndex {
-                tbl_name,
-                columns,
-                where_clause,
-                ..
-            })) = &cmd
-            {
-                // The SQLite parser read `sql`. It reads a plain column name as PostgreSQL does,
-                // but no other expression, so SQLite text of a user index with one is refused.
-                if !has_only_column_keys(columns, where_clause.as_deref()) {
-                    reject_engine_text_of_user_table(tbl_name.as_str(), sql)?;
-                }
-            }
-            return Ok(cmd);
-        };
-        // FIXME(pg-catalog): PostgreSQL stores the analyzed index expressions with oids.
-        // Here each load binds the text again, so a better-matching function created later
-        // could change it. CREATE FUNCTION refuses such overloads, so this cannot happen yet.
-        let parsed = turso_pg_parser::parse_stored_index(stored).map_err(sql_parse_error)?;
-        turso_pg_parser::translator::PostgreSQLTranslator::new()
-            .translate(&parsed)
-            .map(|stmt| Some(ast::Cmd::Stmt(stmt)))
-            .map_err(sql_parse_error)
-    }
-
-    fn rewrite_stored_index_sql(
-        &self,
-        sql: &str,
-        change: &TableChange<'_>,
-    ) -> Result<StoredRewrite> {
-        // SQLite text has only column names ([`Dialect::parse_index_sql`]), which core
-        // renames.
-        let Some(stored) = decode_stored_pg_schema_sql(sql) else {
-            return Ok(StoredRewrite::ByEngine);
-        };
-        // FIXME(pg-catalog): PostgreSQL names columns by number, so a rename changes no
-        // expression. Here a rename edits the parsed tree of the stored text.
-        let rewritten = match *change {
-            TableChange::RenameTable { from, to } => {
-                turso_pg_parser::rename_table_in_stored_index(stored, from, to)
-            }
-            TableChange::RenameColumn { table, from, to } => {
-                turso_pg_parser::rename_column_in_stored_index(stored, table, from, to)
-            }
-            TableChange::Alter { .. } => {
-                unreachable!("the engine changes the text of an index only for a rename")
-            }
-        };
-        let Some(rewritten) = rewritten.map_err(sql_parse_error)? else {
-            return Ok(StoredRewrite::Unchanged);
-        };
-        let rewritten = encode_pg_schema_sql(&rewritten);
-        // A later open reads the index from this text. If it fails, the statement fails.
-        self.parse_index_sql(&rewritten)?;
-        Ok(StoredRewrite::Text(rewritten))
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
@@ -660,6 +450,223 @@ impl Dialect for PostgresDialect {
             None => crate::typer::PgTyper::of_no_database(),
         })
     }
+
+    fn stored_sql(&self) -> &dyn turso_core::dialect::StoredSql {
+        self
+    }
+}
+
+impl turso_core::dialect::StoredSql for PostgresDialect {
+    fn parse_table_sql(&self, schema: &Schema, sql: &str, root_page: i64) -> Result<BTreeTable> {
+        self.read_stored_table(crate::schema_state::schema_state(schema), sql, root_page)
+    }
+
+    fn parse_table_sql_ast(&self, sql: &str) -> Result<turso_core::ast::Stmt> {
+        // Schema rows written by internal SQLite paths (e.g. sqlite_sequence)
+        // carry no frontend marker and are plain SQLite SQL.
+        let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
+            return turso_core::dialect::parse_table_sql_ast(self, sql);
+        };
+
+        let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
+        let translator = turso_pg_parser::translator::PostgreSQLTranslator::new();
+        let stmt = translator
+            .translate(&parse_result)
+            .map_err(sql_parse_error)?;
+        match stmt {
+            stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
+            _ => Err(sqlstate_error(
+                ERRCODE_INTERNAL_ERROR,
+                "expected CREATE TABLE statement",
+                None,
+            )),
+        }
+    }
+
+    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+        let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
+            return turso_core::dialect::table_sql_for_replay(self, sql);
+        };
+
+        let stmt = self.parse_table_sql_ast(sql)?;
+        let turso_core::ast::Stmt::CreateTable { tbl_name, .. } = stmt else {
+            unreachable!("parse_table_sql_ast returned a non-CREATE TABLE statement");
+        };
+        if tbl_name.namespace.is_none() {
+            return Ok(raw_sql.to_string());
+        }
+        // FIXME(pg-vacuum): a reopen refuses SQLite text for a table in a schema. Only VACUUM
+        // replays a table, and VACUUM is refused. Replaying the PostgreSQL text would fix it.
+        Err(sqlstate_error(
+            ERRCODE_FEATURE_NOT_SUPPORTED,
+            "replay of a schema-qualified table is not supported",
+            None,
+        ))
+    }
+
+    fn format_table_sql(
+        &self,
+        input: &str,
+        tbl_name: &turso_core::ast::QualifiedName,
+        _body: &turso_core::ast::CreateTableBody,
+    ) -> Result<String> {
+        let sql = turso_pg_parser::name_create_table(input, tbl_name.name.as_str())
+            .map_err(sql_parse_error)?;
+        Ok(encode_pg_schema_sql(&sql))
+    }
+
+    fn format_rewritten_table_sql(&self, stmt: &turso_core::ast::Stmt) -> Result<String> {
+        let turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } = stmt else {
+            return Err(LimboError::InternalError(
+                "format_rewritten_table_sql requires CREATE TABLE".to_string(),
+            ));
+        };
+        if is_engine_name_of_user_table(tbl_name.name.as_str()) {
+            // FIXME(pg-search-path): PostgreSQL stores the sequence of `DEFAULT nextval('s')`
+            // by oid. Stored text keeps the name, and a later open has no search_path. The session
+            // writes sequence oids into the text first, so a name that core bound is refused here.
+            return Err(sqlstate_error(
+                ERRCODE_FEATURE_NOT_SUPPORTED,
+                "a table definition that names a sequence without its schema is not supported",
+                None,
+            ));
+        }
+        turso_core::dialect::format_table_sql(tbl_name, body)
+    }
+
+    fn rewrite_stored_table_sql(
+        &self,
+        sql: &str,
+        change: &TableChange<'_>,
+    ) -> Result<StoredRewrite> {
+        let Some(stored) = decode_stored_pg_schema_sql(sql) else {
+            let turso_core::ast::Stmt::CreateTable { tbl_name, .. } =
+                turso_core::dialect::parse_table_sql_ast(self, sql)?
+            else {
+                unreachable!("parse_table_sql_ast returned a non-CREATE TABLE statement");
+            };
+            reject_engine_text_of_user_table(tbl_name.name.as_str(), sql)?;
+            return Ok(StoredRewrite::ByEngine);
+        };
+        let rewritten = match *change {
+            TableChange::Alter {
+                names: StoredNames::Bound,
+                ..
+            } => {
+                // FIXME(pg-search-path): as in `format_rewritten_table_sql`, the stored text
+                // lacks the sequence's schema. PostgreSQL stores its oid.
+                return Err(sqlstate_error(
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
+                    "ALTER TABLE with an expression that names a sequence without its schema \
+                     is not supported",
+                    None,
+                ));
+            }
+            // The session wrote `statement` with qualified user types, so the column goes into
+            // the stored text as it is.
+            TableChange::Alter {
+                statement,
+                names: StoredNames::AsWritten,
+            } => Some(turso_pg_parser::alter_stored_table(stored, statement)),
+            TableChange::RenameTable { from, to } => {
+                turso_pg_parser::rename_table_in_stored_table(stored, from, to).transpose()
+            }
+            TableChange::RenameColumn { table, from, to } => {
+                turso_pg_parser::rename_column_in_stored_table(stored, table, from, to).transpose()
+            }
+        };
+        let Some(rewritten) = rewritten.transpose().map_err(sql_parse_error)? else {
+            return Ok(StoredRewrite::Unchanged);
+        };
+        Ok(StoredRewrite::Text(encode_pg_schema_sql(&rewritten)))
+    }
+
+    fn format_index_sql(
+        &self,
+        index: &turso_core::dialect::CreateIndex<'_>,
+        engine_sql: String,
+        idx_name: &ast::Name,
+        tbl_name: &ast::Name,
+    ) -> Result<String> {
+        // FIXME(pg-catalog): an index with an expression, a COLLATE or a predicate keeps its
+        // statement text, because the PostgreSQL parser cannot read back core's printed form.
+        // A stored typed expression tree would replace both text forms.
+        let ast::Stmt::CreateIndex {
+            columns,
+            where_clause,
+            ..
+        } = index.statement
+        else {
+            unreachable!("the statement of a new index is CREATE INDEX");
+        };
+        if has_only_column_keys(columns, where_clause.as_deref()) {
+            return Ok(engine_sql);
+        }
+        let sql =
+            turso_pg_parser::name_stored_index(index.input, idx_name.as_str(), tbl_name.as_str())
+                .map_err(sql_parse_error)?;
+        Ok(encode_pg_schema_sql(&sql))
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<ast::Cmd>> {
+        let Some(stored) = decode_stored_pg_schema_sql(sql) else {
+            let cmd = turso_core::dialect::parse_statement(self, sql)?;
+            if let Some(ast::Cmd::Stmt(ast::Stmt::CreateIndex {
+                tbl_name,
+                columns,
+                where_clause,
+                ..
+            })) = &cmd
+            {
+                // The SQLite parser read `sql`. It reads a plain column name as PostgreSQL does,
+                // but no other expression, so SQLite text of a user index with one is refused.
+                if !has_only_column_keys(columns, where_clause.as_deref()) {
+                    reject_engine_text_of_user_table(tbl_name.as_str(), sql)?;
+                }
+            }
+            return Ok(cmd);
+        };
+        // FIXME(pg-catalog): PostgreSQL stores the analyzed index expressions with oids.
+        // Here each load binds the text again, so a better-matching function created later
+        // could change it. CREATE FUNCTION refuses such overloads, so this cannot happen yet.
+        let parsed = turso_pg_parser::parse_stored_index(stored).map_err(sql_parse_error)?;
+        turso_pg_parser::translator::PostgreSQLTranslator::new()
+            .translate(&parsed)
+            .map(|stmt| Some(ast::Cmd::Stmt(stmt)))
+            .map_err(sql_parse_error)
+    }
+
+    fn rewrite_stored_index_sql(
+        &self,
+        sql: &str,
+        change: &TableChange<'_>,
+    ) -> Result<StoredRewrite> {
+        // SQLite text has only column names ([`StoredSql::parse_index_sql`]), which core
+        // renames.
+        let Some(stored) = decode_stored_pg_schema_sql(sql) else {
+            return Ok(StoredRewrite::ByEngine);
+        };
+        // FIXME(pg-catalog): PostgreSQL names columns by number, so a rename changes no
+        // expression. Here a rename edits the parsed tree of the stored text.
+        let rewritten = match *change {
+            TableChange::RenameTable { from, to } => {
+                turso_pg_parser::rename_table_in_stored_index(stored, from, to)
+            }
+            TableChange::RenameColumn { table, from, to } => {
+                turso_pg_parser::rename_column_in_stored_index(stored, table, from, to)
+            }
+            TableChange::Alter { .. } => {
+                unreachable!("the engine changes the text of an index only for a rename")
+            }
+        };
+        let Some(rewritten) = rewritten.map_err(sql_parse_error)? else {
+            return Ok(StoredRewrite::Unchanged);
+        };
+        let rewritten = encode_pg_schema_sql(&rewritten);
+        // A later open reads the index from this text. If it fails, the statement fails.
+        self.parse_index_sql(&rewritten)?;
+        Ok(StoredRewrite::Text(rewritten))
+    }
 }
 
 impl PostgresDialect {
@@ -687,6 +694,8 @@ impl PostgresDialect {
                 root_page,
                 true,
                 self.ident_rules(),
+                // The engine made the table for itself, with the names of SQLite.
+                turso_core::dialect::ConstraintIndexName::TableAndNumber,
                 ColumnTyping {
                     typer: None,
                     search_order: &[],
@@ -722,6 +731,7 @@ impl PostgresDialect {
                     root_page,
                     true,
                     self.ident_rules(),
+                    self.facts().schema.constraint_index_name,
                     // The stored definition has no session. It qualifies every type
                     // outside pg_catalog.
                     ColumnTyping {
@@ -731,7 +741,7 @@ impl PostgresDialect {
                     },
                 )?;
                 // ALTER TABLE edits this text, not a print of the table.
-                table.dialect_sql = Some(sql.into());
+                table.stored_definition = StoredDefinition::dialect_text(sql);
                 Ok(table)
             }
             _ => Err(sqlstate_error(
@@ -1513,7 +1523,6 @@ snapshot_catalogs! {
 
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (12018, "pg_policies", PgPoliciesTable, View, false),
-    (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
     (12048, "pg_sequences", PgSequencesTable, View, false),
@@ -2417,103 +2426,6 @@ impl SnapshotRows for PgAuthMembersTable {
     }
 }
 
-/// pg_proc: the built-in rows and the user functions.
-#[derive(Debug)]
-struct PgProcTable;
-
-impl SnapshotRows for PgProcTable {
-    const NAME: &'static str = "pg_proc";
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 3500.0;
-    const ESTIMATED_ROWS: u32 = 3500;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let builtin = turso_pg_catalog::BUILTIN_CATALOGS
-            .iter()
-            .find(|catalog| catalog.name == "pg_proc")
-            .expect("pg_proc is a catalog");
-        let mut rows: Vec<Vec<Value>> = (0..builtin.rows.len())
-            .map(|index| {
-                let mut row = Vec::new();
-                builtin
-                    .rows
-                    .row(index, &mut crate::catalog_columns::PrintedRow(&mut row));
-                row
-            })
-            .collect();
-        rows.extend(sql_function_rows(conn));
-        rows
-    }
-}
-
-/// The `pg_proc` rows of the functions that users defined with CREATE
-/// FUNCTION.
-fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
-    let schema = conn.current_schema();
-    let Some(state) = crate::schema_state::schema_state(&schema) else {
-        return Vec::new();
-    };
-    state
-        .functions
-        .iter()
-        .map(|function| {
-            let definition = &function.definition;
-            let row = crate::type_catalog::user_proc_row(function);
-            assert!(
-                row.proallargtypes.is_none()
-                    && row.proargmodes.is_none()
-                    && row.proargdefaults.is_none(),
-                "a user function has only IN parameters and no defaults"
-            );
-            let argument_types = row
-                .proargtypes
-                .iter()
-                .map(|oid| oid.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let argument_names = row.proargnames.map_or(Value::Null, |names| {
-                let mut text = String::new();
-                turso_pg_catalog::push_array(&names, &mut text);
-                Value::build_text(text)
-            });
-            let oid = |oid: Oid| Value::from_i64(i64::from(oid));
-            let flag = |flag: bool| Value::from_i64(i64::from(flag));
-            let letter = |letter: char| Value::build_text(letter.to_string());
-            vec![
-                oid(row.oid),                                             // oid
-                Value::build_text(row.proname.into_owned()),              // proname
-                oid(row.pronamespace),                                    // pronamespace
-                Value::from_i64(role_oid(function.owner)),                // proowner
-                oid(crate::type_catalog::SQL_LANGUAGE_OID),               // prolang
-                Value::from_f64(definition.hints.cost),                   // procost
-                Value::from_f64(0.0),                                     // prorows
-                oid(row.provariadic),                                     // provariadic
-                Value::from_i64(0),                                       // prosupport
-                letter(row.prokind),                                      // prokind
-                Value::from_i64(0),                                       // prosecdef
-                flag(row.proleakproof),                                   // proleakproof
-                flag(row.proisstrict),                                    // proisstrict
-                flag(row.proretset),                                      // proretset
-                letter(row.provolatile),                                  // provolatile
-                Value::build_text(definition.hints.parallel.to_string()), // proparallel
-                Value::from_i64(row.proargtypes.len() as i64),            // pronargs
-                Value::from_i64(row.pronargdefaults as i64),              // pronargdefaults
-                oid(row.prorettype),                                      // prorettype
-                Value::build_text(argument_types),                        // proargtypes
-                Value::Null,                                              // proallargtypes
-                Value::Null,                                              // proargmodes
-                argument_names,                                           // proargnames
-                Value::Null,                                              // proargdefaults
-                Value::Null,                                              // protrftypes
-                Value::build_text(definition.source.clone()),             // prosrc
-                Value::Null,                                              // probin
-                Value::Null,                                              // prosqlbody
-                Value::Null,                                              // proconfig
-                Value::Null,                                              // proacl
-            ]
-        })
-        .collect()
-}
 /// The current database's name: its file stem, or `:memory:`. Every place that
 /// names the database uses this.
 pub(crate) fn current_database_name(conn: &Connection) -> String {
@@ -4357,6 +4269,7 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
 mod tests {
     use super::*;
     use crate::{Database, Numeric, PlatformIO, StepResult};
+    use turso_core::dialect::StoredSql;
 
     #[test]
     fn the_stored_text_of_a_domain_check_is_read_back() {
@@ -4399,9 +4312,8 @@ mod tests {
             PostgresDialect
                 .read_stored_table(None, &own, 2)
                 .unwrap()
-                .dialect_sql
-                .as_deref(),
-            Some(own.as_str())
+                .stored_definition,
+            StoredDefinition::dialect_text(own.as_str())
         );
 
         // SQLite text of an engine table.
@@ -4420,7 +4332,11 @@ mod tests {
             let table = PostgresDialect
                 .read_stored_table(None, engine_table, 2)
                 .unwrap();
-            assert_eq!(table.dialect_sql, None, "{engine_table}");
+            assert_eq!(
+                table.stored_definition,
+                StoredDefinition::printed_by_engine(),
+                "{engine_table}"
+            );
         }
 
         // SQLite text of a user table, as old ALTER TABLE code stored it.
@@ -4577,14 +4493,9 @@ mod tests {
         assert_eq!(engine_name("kept_b").as_deref(), Some("kept_b"));
         // The primary key of a rowid table has no index in the schema.
         assert_eq!(engine_name("kept_pkey"), None);
-        assert_eq!(
-            engine_name("kept_a_key").as_deref(),
-            Some("sqlite_autoindex___turso_ns2200_kept_1")
-        );
-        assert_eq!(
-            engine_name("kept_b_key").as_deref(),
-            Some("sqlite_autoindex___turso_ns2200_kept_2")
-        );
+        // The schema names the index of a constraint after the constraint.
+        assert_eq!(engine_name("kept_a_key").as_deref(), Some("kept_a_key"));
+        assert_eq!(engine_name("kept_b_key").as_deref(), Some("kept_b_key"));
         // The catalog that the connection loaded has the same names.
         let loaded = crate::classes::class_catalog(&schema).unwrap();
         for class in catalog.classes() {
@@ -4863,6 +4774,11 @@ mod tests {
             for (name, kind) in catalog_names.iter().zip(at_open) {
                 assert_ne!(kind, "missing", "{name}");
             }
+            assert!(conn
+                .inner()
+                .current_schema()
+                .get_btree_table(NamespaceId::ROOT, "pg_extension")
+                .is_some());
             assert_eq!(
                 conn.prepare("SELECT setting FROM pg_settings WHERE name = 'search_path'")
                     .unwrap()

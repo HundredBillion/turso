@@ -244,10 +244,13 @@ pub enum Stmt {
         /// The number of parameters. A schema has one function of a name
         /// for each number of parameters.
         argument_count: usize,
-        /// The expression that a call of the function computes, with the
-        /// parameters of the function as numbered parameters. The engine
-        /// checks that it can compile the expression in place of a call.
-        body: Box<Expr>,
+        /// The expression that the engine compiles in place of a call of
+        /// the function, with the parameters of the function as numbered
+        /// parameters. The engine checks that it can compile the expression
+        /// in place of a call. None when the frontend refuses each call of
+        /// the function, such as a call of a trigger function in PostgreSQL:
+        /// then the engine compiles no call of it.
+        inlined_expression: Option<Box<Expr>>,
         /// The declared parameter and result types. None in SQLite, and when the types are
         /// known only at a call, as for a parameter of type `anyelement`.
         types: Option<FunctionTypes>,
@@ -2939,6 +2942,22 @@ pub struct FrameClause {
     pub exclude: Option<FrameExclude>,
 }
 
+impl FrameClause {
+    /// The frame's offsets. `ROWS 2 PRECEDING` has one, `ROWS CURRENT ROW` has none.
+    pub fn offsets(&self) -> impl Iterator<Item = &Expr> {
+        std::iter::once(&self.start)
+            .chain(&self.end)
+            .filter_map(FrameBound::offset)
+    }
+
+    /// Same as [Self::offsets], but you can change them.
+    pub fn offsets_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        std::iter::once(&mut self.start)
+            .chain(&mut self.end)
+            .filter_map(FrameBound::offset_mut)
+    }
+}
+
 /// Frame modes
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2965,6 +2984,24 @@ pub enum FrameBound {
     UnboundedFollowing,
     /// `UNBOUNDED PRECEDING`
     UnboundedPreceding,
+}
+
+impl FrameBound {
+    /// The 1 in `1 PRECEDING`. None for `CURRENT ROW` and `UNBOUNDED`.
+    pub fn offset(&self) -> Option<&Expr> {
+        match self {
+            Self::Preceding(offset) | Self::Following(offset) => Some(offset),
+            Self::CurrentRow | Self::UnboundedFollowing | Self::UnboundedPreceding => None,
+        }
+    }
+
+    /// Same as [Self::offset], but you can change it.
+    pub fn offset_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Self::Preceding(offset) | Self::Following(offset) => Some(offset),
+            Self::CurrentRow | Self::UnboundedFollowing | Self::UnboundedPreceding => None,
+        }
+    }
 }
 
 /// Frame exclusions

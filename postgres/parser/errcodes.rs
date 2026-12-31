@@ -30,6 +30,8 @@ pub const ERRCODE_DATETIME_VALUE_OUT_OF_RANGE: &str = "22008";
 pub const ERRCODE_DIVISION_BY_ZERO: &str = "22012";
 pub const ERRCODE_INTERVAL_FIELD_OVERFLOW: &str = "22015";
 pub const ERRCODE_INVALID_ARGUMENT_FOR_LOG: &str = "2201E";
+pub const ERRCODE_INVALID_ARGUMENT_FOR_NTILE: &str = "22014";
+pub const ERRCODE_INVALID_ARGUMENT_FOR_NTH_VALUE: &str = "22016";
 pub const ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION: &str = "2201F";
 pub const ERRCODE_INVALID_ARGUMENT_FOR_WIDTH_BUCKET_FUNCTION: &str = "2201G";
 pub const ERRCODE_INVALID_DATETIME_FORMAT: &str = "22007";
@@ -74,6 +76,9 @@ pub const ERRCODE_INVALID_SQL_STATEMENT_NAME: &str = "26000";
 
 // Class 2B - Dependent Privilege Descriptors Still Exist
 pub const ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+
+// Class 39 - External Routine Invocation Exception
+pub const ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION: &str = "39000";
 
 // Class 3B - Savepoint Exception
 pub const ERRCODE_S_E_INVALID_SPECIFICATION: &str = "3B001";

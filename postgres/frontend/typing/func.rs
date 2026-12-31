@@ -396,12 +396,9 @@ impl TyperState {
     pub(crate) fn resolve_aggregate_transtype(
         &self,
         aggfuncid: Oid,
+        mut aggtranstype: Oid,
         input_types: &[Oid],
     ) -> Result<Oid> {
-        let aggform = self.catalog.aggregate(aggfuncid).ok_or_else(|| {
-            Report::internal(format!("cache lookup failed for aggregate {aggfuncid}"))
-        })?;
-        let mut aggtranstype = aggform.aggtranstype;
         if is_polymorphic_type(aggtranstype) {
             let mut declared_arg_types = self.proc_row(aggfuncid)?.proargtypes.to_vec();
             let agg_nargs = declared_arg_types.len();
@@ -642,8 +639,10 @@ impl ParseState<'_> {
                 }
             }
         }
-        // FIXME(pg-typed-call): window and set-returning calls need a WindowFunc and a
-        // FuncExpr with funcretset. The typed tree has neither, so the tree has no type for them.
+        // Core makes the Aggregate or WindowFunc node, after it has checked that the call is
+        // allowed here.
+        // FIXME(pg-typed-call): `SELECT generate_series(1, 3)` returns many rows. PostgreSQL has
+        // a node for that (a FuncExpr with funcretset). We do not, so the call gets no type.
         let args: Vec<Box<Expr>> = fargs.into_iter().map(Box::new).collect();
         *node = if agg_star {
             assert!(args.is_empty(), "f(*) has no arguments");
@@ -1034,10 +1033,14 @@ impl ParseState<'_> {
                 )
                 .into());
             }
-            CallKind::Window
+            CallKind::Window { aggregate: winagg }
         };
 
-        self.require_implementation(detail.funcid)?;
+        // Do not complain about missing code for a window function yet. First the user must hear
+        // that `WHERE lag(x) OVER () = 1` is not allowed (42P20).
+        if kind != (CallKind::Window { aggregate: false }) {
+            self.require_implementation(detail.funcid)?;
+        }
         Ok(ResolvedCall::Function {
             funcid: detail.funcid,
             kind,
