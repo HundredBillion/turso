@@ -2437,13 +2437,17 @@ impl ProgramBuilder {
         &mut self,
         main_is_readonly: bool,
     ) -> Result<(), alloc::TryReserveError> {
-        let writes_only_other_databases =
-            !self.write_databases.is_empty() && !self.write_databases.get(crate::MAIN_DB_ID);
-        if main_is_readonly && writes_only_other_databases {
+        if main_is_readonly && self.writes_only_databases_other_than_main() {
             self.begin_read_operation()
         } else {
             self.begin_write_operation()
         }
+    }
+
+    /// Whether the statement registered a write on a database, and none of them
+    /// is main.
+    pub(crate) fn writes_only_databases_other_than_main(&self) -> bool {
+        !self.write_databases.is_empty() && !self.write_databases.get(crate::MAIN_DB_ID)
     }
 
     /// Starts a write on `database_id`. Returns the schema cookie of the database
@@ -2464,10 +2468,6 @@ impl ProgramBuilder {
                 .insert(database_id, schema_cookie);
         }
         Ok(schema_cookie)
-    }
-
-    pub fn has_write_database(&self) -> bool {
-        !self.write_databases.is_empty()
     }
 
     pub(crate) fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
