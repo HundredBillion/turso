@@ -326,6 +326,10 @@ pub struct sqlite3_stmt {
     /// High-water mark of `search_count` already published to the global
     /// counter, so each step contributes only the delta.
     pub(crate) prev_search_count: i64,
+    /// The result code of the last step when that step failed, else
+    /// `SQLITE_OK`. Like `Vdbe.rc` in SQLite: sqlite3_reset and
+    /// sqlite3_finalize return it, and then it is cleared.
+    step_error: ffi::c_int,
 }
 
 #[cfg(feature = "csv")]
@@ -354,6 +358,7 @@ impl sqlite3_stmt {
             text_cache: vec![vec![]; n_cols],
             value_cache: (0..n_cols).map(|_| None).collect(),
             prev_search_count: 0,
+            step_error: SQLITE_OK,
         }
     }
     #[inline]
@@ -1114,20 +1119,22 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
     sqlite3_prepare_v2(db, sql, n_byte, out_stmt, tail)
 }
 
+/// Runs a statement that can write to its end, and returns the error of the
+/// last step, which can be a step from before this call. The error is then
+/// cleared.
 unsafe fn stmt_run_to_completion(stmt: *mut sqlite3_stmt) -> ffi::c_int {
     let stmt_ref = &mut *stmt;
     // A read-only statement has nothing left to commit. The caller resets or
     // drops it next, which ends its read transaction.
-    if stmt_ref.stmt.get_program().is_readonly() {
-        return SQLITE_OK;
-    }
-    while stmt_ref.stmt.execution_state().is_running() {
-        let result = sqlite3_step(stmt);
-        if result != SQLITE_DONE && result != SQLITE_ROW {
-            return result;
+    if !stmt_ref.stmt.get_program().is_readonly() {
+        while stmt_ref.stmt.execution_state().is_running() {
+            let result = sqlite3_step(stmt);
+            if result != SQLITE_DONE && result != SQLITE_ROW {
+                break;
+            }
         }
     }
-    SQLITE_OK
+    std::mem::replace(&mut stmt_ref.step_error, SQLITE_OK)
 }
 
 #[no_mangle]
@@ -1215,6 +1222,11 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> ffi::c_int {
             let mut db_inner = db.inner.lock().unwrap();
             set_db_err(&mut db_inner, err)
         }
+    };
+    stmt.step_error = if rc == SQLITE_ROW || rc == SQLITE_DONE {
+        SQLITE_OK
+    } else {
+        rc
     };
     let current = stmt.stmt.search_count();
     let delta = current - stmt.prev_search_count;
